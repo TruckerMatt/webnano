@@ -1,0 +1,699 @@
+import { renderSVG } from "uqr";
+import {
+  POCKET_CHANGE_WARNING_XNO,
+  type BalanceInfo,
+  type PublicWalletState,
+} from "../core/protocol";
+import { formatXnoDisplay, rawToXno, xnoToRaw } from "../core/units";
+
+function sendUi<T>(action: string, payload?: Record<string, unknown>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    chrome.runtime.sendMessage(
+      { type: "WEBNANO_UI_REQUEST", action, payload },
+      (res?: { ok?: boolean; result?: T; error?: { message?: string } }) => {
+        if (chrome.runtime.lastError) {
+          reject(new Error(chrome.runtime.lastError.message));
+          return;
+        }
+        if (!res?.ok) {
+          reject(new Error(res?.error?.message ?? "Request failed"));
+          return;
+        }
+        resolve(res.result as T);
+      }
+    );
+  });
+}
+
+function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  opts: { className?: string; text?: string; title?: string } = {}
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (opts.className) node.className = opts.className;
+  if (opts.text !== undefined) node.textContent = opts.text;
+  if (opts.title) node.title = opts.title;
+  return node;
+}
+
+const root = document.getElementById("root")!;
+const lockBtn = document.getElementById("lock-btn") as HTMLButtonElement;
+
+let activeTab: "home" | "send" | "sites" | "settings" = "home";
+let showQr = false;
+let currentState: PublicWalletState | null = null;
+let lastMnemonicBackup: string | null = null;
+let feedbackMsg = "";
+let feedbackIsError = false;
+let renderSeq = 0;
+
+function setFeedback(msg: string, isError = false) {
+  feedbackMsg = msg;
+  feedbackIsError = isError;
+}
+
+function clear(node: HTMLElement) {
+  while (node.firstChild) node.removeChild(node.firstChild);
+}
+
+lockBtn.onclick = async () => {
+  try {
+    await sendUi("lock");
+    lastMnemonicBackup = null;
+    setFeedback("");
+    await loadAndRender();
+  } catch (err) {
+    setFeedback(err instanceof Error ? err.message : "Failed to lock", true);
+    await loadAndRender().catch(() => undefined);
+  }
+};
+
+function renderOnboarding() {
+  lockBtn.style.display = "none";
+  clear(root);
+
+  const card = el("div", { className: "card" });
+  card.appendChild(el("h2", { text: "Pocket-Change Nano Wallet" }));
+  card.appendChild(
+    el("p", {
+      className: "muted",
+      text: "Lightweight spending wallet for 1-click desktop micropayments via window.nano. Keep only small amounts here.",
+    })
+  );
+
+  const modeRow = el("div", { className: "row" });
+  modeRow.style.margin = "10px 0";
+  const createBtn = el("button", { text: "Create New", className: "full" });
+  const importBtn = el("button", {
+    text: "Import Phrase / Seed",
+    className: "secondary full",
+  });
+  modeRow.appendChild(createBtn);
+  modeRow.appendChild(importBtn);
+  card.appendChild(modeRow);
+
+  const formArea = el("div");
+  const statusEl = el("p", { className: "error-msg" });
+
+  const renderForm = (mode: "create" | "import") => {
+    clear(formArea);
+    statusEl.textContent = "";
+    let importInput: HTMLTextAreaElement | null = null;
+    if (mode === "import") {
+      formArea.appendChild(
+        el("label", { text: "BIP39 recovery phrase or 64/128-char hex seed" })
+      );
+      importInput = el("textarea");
+      importInput.placeholder = "word1 word2 ... or hex seed";
+      formArea.appendChild(importInput);
+    }
+    formArea.appendChild(el("label", { text: "Vault Password (min 8 chars)" }));
+    const pw = el("input");
+    pw.type = "password";
+    pw.autocomplete = "new-password";
+    formArea.appendChild(pw);
+
+    formArea.appendChild(el("label", { text: "Confirm Password" }));
+    const pw2 = el("input");
+    pw2.type = "password";
+    pw2.autocomplete = "new-password";
+    formArea.appendChild(pw2);
+
+    const submit = el("button", {
+      text: mode === "create" ? "Create Encrypted Wallet" : "Import Wallet",
+      className: "success full",
+    });
+    submit.style.marginTop = "10px";
+    submit.onclick = async () => {
+      statusEl.textContent = "";
+      if (pw.value.length < 8) {
+        statusEl.textContent = "Password must be at least 8 characters.";
+        return;
+      }
+      if (pw.value !== pw2.value) {
+        statusEl.textContent = "Passwords do not match.";
+        return;
+      }
+      submit.disabled = true;
+      try {
+        if (mode === "create") {
+          const res = await sendUi<{ address: string; mnemonic: string }>(
+            "createWallet",
+            { password: pw.value }
+          );
+          lastMnemonicBackup = res.mnemonic;
+        } else {
+          const val = (importInput?.value ?? "").trim();
+          if (/^[0-9a-fA-F]{64}$|^[0-9a-fA-F]{128}$/.test(val)) {
+            await sendUi("importSeed", { seed: val, password: pw.value });
+          } else {
+            await sendUi("importMnemonic", { mnemonic: val, password: pw.value });
+          }
+        }
+        await loadAndRender();
+      } catch (err) {
+        statusEl.textContent = err instanceof Error ? err.message : "Failed";
+      } finally {
+        submit.disabled = false;
+      }
+    };
+    formArea.appendChild(submit);
+  };
+
+  createBtn.onclick = () => renderForm("create");
+  importBtn.onclick = () => renderForm("import");
+  renderForm("create");
+
+  card.appendChild(formArea);
+  card.appendChild(statusEl);
+  root.appendChild(card);
+}
+
+function renderUnlock(state: PublicWalletState) {
+  lockBtn.style.display = "none";
+  clear(root);
+
+  const card = el("div", { className: "card" });
+  card.appendChild(el("h2", { text: "Unlock WebNano" }));
+  if (state.address) {
+    card.appendChild(el("div", { className: "addr-box mono", text: state.address }));
+  }
+
+  const form = el("form");
+  form.appendChild(el("label", { text: "Vault Password" }));
+  const pw = el("input");
+  pw.type = "password";
+  pw.autocomplete = "current-password";
+  form.appendChild(pw);
+
+  const errEl = el("p", { className: "error-msg" });
+  const btn = el("button", { text: "Unlock", className: "full" });
+  btn.type = "submit";
+  btn.style.marginTop = "10px";
+  form.appendChild(btn);
+
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    errEl.textContent = "";
+    btn.disabled = true;
+    try {
+      await sendUi("unlock", { password: pw.value });
+      await loadAndRender(true);
+    } catch (err) {
+      errEl.textContent = err instanceof Error ? err.message : "Incorrect password";
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  card.appendChild(form);
+  card.appendChild(errEl);
+  root.appendChild(card);
+}
+
+function renderBackupBanner() {
+  if (!lastMnemonicBackup) return;
+  const card = el("div", { className: "card" });
+  card.style.borderColor = "rgba(251, 191, 36, 0.5)";
+  card.appendChild(el("h3", { text: "Save Your Recovery Phrase" }));
+  card.appendChild(
+    el("p", {
+      className: "muted",
+      text: "Back up these 24 words offline. Anyone with them controls this wallet.",
+    })
+  );
+  card.appendChild(
+    el("div", { className: "addr-box mono", text: lastMnemonicBackup })
+  );
+  const doneBtn = el("button", {
+    text: "I Saved It",
+    className: "secondary full",
+  });
+  doneBtn.onclick = () => {
+    lastMnemonicBackup = null;
+    renderDashboard(currentState!);
+  };
+  card.appendChild(doneBtn);
+  root.appendChild(card);
+}
+
+function renderHomeTab(state: PublicWalletState) {
+  const bal = state.cachedBalance;
+  const confirmedRaw = BigInt(bal?.confirmedRaw ?? "0");
+  const pendingRaw = BigInt(bal?.pendingRaw ?? "0");
+
+  if (confirmedRaw > xnoToRaw(POCKET_CHANGE_WARNING_XNO)) {
+    root.appendChild(
+      el("div", {
+        className: "warn-banner",
+        text: `High balance for a hot browser wallet (>${POCKET_CHANGE_WARNING_XNO} XNO). Consider keeping only pocket change here.`,
+      })
+    );
+  }
+
+  const card = el("div", { className: "card" });
+  card.style.textAlign = "center";
+  card.appendChild(el("div", { className: "muted", text: "Available Balance" }));
+  card.appendChild(
+    el("div", {
+      className: "balance",
+      text: `${formatXnoDisplay(confirmedRaw)} XNO`,
+      title: `${confirmedRaw.toString()} raw`,
+    })
+  );
+
+  if (pendingRaw > 0n) {
+    const pendRow = el("div", {
+      className: "muted",
+      text: `Pending: +${formatXnoDisplay(pendingRaw)} XNO (${bal?.pendingCount ?? 0})`,
+    });
+    pendRow.style.marginTop = "4px";
+    card.appendChild(pendRow);
+  }
+
+  const addr = state.address ?? "";
+  card.appendChild(el("div", { className: "addr-box mono", text: addr }));
+
+  if (showQr && addr) {
+    const qrWrap = el("div", { className: "qr-wrap" });
+    const svg = renderSVG(`nano:${addr}`, {
+      ecc: "M",
+      border: 2,
+      pixelSize: 5,
+      whiteColor: "#ffffff",
+      blackColor: "#0a0e14",
+    });
+    const img = document.createElement("img");
+    img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+    img.alt = "Fund WebNano QR code";
+    img.width = 150;
+    img.height = 150;
+    img.style.display = "block";
+    qrWrap.appendChild(img);
+    card.appendChild(qrWrap);
+  }
+
+  const row = el("div", { className: "row-wrap" });
+  row.style.justifyContent = "center";
+
+  const copyBtn = el("button", { text: "Copy Address", className: "secondary sm" });
+  copyBtn.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(addr);
+      copyBtn.textContent = "Copied!";
+      setTimeout(() => (copyBtn.textContent = "Copy Address"), 1200);
+    } catch {
+      copyBtn.textContent = "Copy failed";
+    }
+  };
+
+  const qrBtn = el("button", {
+    text: showQr ? "Hide QR" : "Show QR",
+    className: "secondary sm",
+  });
+  qrBtn.onclick = () => {
+    showQr = !showQr;
+    renderDashboard(state);
+  };
+
+  const refreshBtn = el("button", { text: "Refresh", className: "secondary sm" });
+  refreshBtn.onclick = async () => {
+    refreshBtn.disabled = true;
+    try {
+      await sendUi<BalanceInfo>("refreshBalance");
+      setFeedback("Balance updated.");
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : "Refresh failed", true);
+    } finally {
+      await loadAndRender();
+    }
+  };
+
+  const receiveBtn = el("button", {
+    text: pendingRaw > 0n ? `Receive (${bal?.pendingCount})` : "Receive Pending",
+    className: pendingRaw > 0n ? "success sm" : "sm",
+  });
+  receiveBtn.onclick = async () => {
+    receiveBtn.disabled = true;
+    try {
+      const res = await sendUi<{
+        receivedCount: number;
+        totalReceivedRaw: string;
+        hasMore?: boolean;
+        error?: string;
+      }>("receivePending");
+      if (res.receivedCount > 0) {
+        const suffix = res.error
+          ? ` (stopped early: ${res.error})`
+          : res.hasMore
+            ? " (more pending — click Receive again)"
+            : "";
+        setFeedback(
+          `Received ${formatXnoDisplay(res.totalReceivedRaw)} XNO (${res.receivedCount} block${res.receivedCount === 1 ? "" : "s"})${suffix}.`,
+          Boolean(res.error)
+        );
+      } else {
+        setFeedback("No pending blocks to receive.");
+      }
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : "Receive failed", true);
+    } finally {
+      await loadAndRender();
+    }
+  };
+
+  row.appendChild(copyBtn);
+  row.appendChild(qrBtn);
+  row.appendChild(refreshBtn);
+  row.appendChild(receiveBtn);
+  card.appendChild(row);
+  root.appendChild(card);
+
+  // Recent Activity
+  const actCard = el("div", { className: "card" });
+  actCard.appendChild(el("h3", { text: "Recent Activity" }));
+  if (state.activity.length === 0) {
+    actCard.appendChild(el("p", { className: "muted", text: "No transactions yet." }));
+  } else {
+    for (const item of state.activity.slice(0, 8)) {
+      const div = el("div", { className: "list-item" });
+      const top = el("div", { className: "space-between" });
+      const left = el("span", {
+        text: `${item.type === "receive" ? "Received" : "Sent"} ${formatXnoDisplay(item.amountRaw)} XNO`,
+      });
+      left.style.fontWeight = "600";
+      top.appendChild(left);
+      if (item.autoApproved) {
+        top.appendChild(el("span", { className: "badge auto", text: "AUTO" }));
+      } else if (item.origin) {
+        top.appendChild(el("span", { className: "badge", text: "SITE" }));
+      }
+      div.appendChild(top);
+      div.appendChild(
+        el("div", {
+          className: "muted mono",
+          text: item.origin
+            ? `${item.origin} · ${item.hash.slice(0, 12)}…`
+            : `${item.hash.slice(0, 20)}…`,
+        })
+      );
+      actCard.appendChild(div);
+    }
+  }
+  root.appendChild(actCard);
+}
+
+function renderSendTab() {
+  const card = el("div", { className: "card" });
+  card.appendChild(el("h3", { text: "Send Nano (XNO)" }));
+
+  const form = el("form");
+  form.appendChild(el("label", { text: "Recipient Address" }));
+  const toInput = el("input");
+  toInput.placeholder = "nano_...";
+  form.appendChild(toInput);
+
+  form.appendChild(el("label", { text: "Amount (XNO)" }));
+  const amtInput = el("input");
+  amtInput.placeholder = "0.001";
+  form.appendChild(amtInput);
+
+  form.appendChild(el("label", { text: "Local Note (optional)" }));
+  const memoInput = el("input");
+  memoInput.placeholder = "Coffee, API credit, etc.";
+  form.appendChild(memoInput);
+
+  const btn = el("button", { text: "Send XNO", className: "success full" });
+  btn.type = "submit";
+  btn.style.marginTop = "12px";
+  form.appendChild(btn);
+
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    btn.disabled = true;
+    try {
+      const res = await sendUi<{ hash: string }>("manualSend", {
+        to: toInput.value.trim(),
+        amountXno: amtInput.value.trim(),
+        memo: memoInput.value.trim() || undefined,
+      });
+      setFeedback(`Sent! Hash: ${res.hash.slice(0, 16)}…`);
+      activeTab = "home";
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : "Send failed", true);
+    } finally {
+      await loadAndRender();
+    }
+  };
+
+  card.appendChild(form);
+  root.appendChild(card);
+}
+
+function renderSitesTab(state: PublicWalletState) {
+  const card = el("div", { className: "card" });
+  card.appendChild(el("h3", { text: "Connected Sites & Auto-Approve" }));
+  card.appendChild(
+    el("p", {
+      className: "muted",
+      text: "Set per-transaction and 24-hour daily auto-approve caps in XNO (0 = always ask).",
+    })
+  );
+
+  if (state.permissions.length === 0) {
+    card.appendChild(
+      el("p", { className: "muted", text: "No sites connected yet." })
+    );
+  } else {
+    for (const perm of state.permissions) {
+      const item = el("div", { className: "list-item" });
+      const head = el("div", { className: "space-between" });
+      head.appendChild(el("span", { className: "mono", text: perm.origin }));
+      const revokeBtn = el("button", { text: "Revoke", className: "danger sm" });
+      revokeBtn.onclick = async () => {
+        try {
+          await sendUi("revokeOrigin", { origin: perm.origin });
+          setFeedback(`Revoked ${perm.origin}`);
+        } catch (err) {
+          setFeedback(err instanceof Error ? err.message : "Revoke failed", true);
+        } finally {
+          await loadAndRender().catch(() => undefined);
+        }
+      };
+      head.appendChild(revokeBtn);
+      item.appendChild(head);
+
+      const grid = el("div", { className: "row" });
+      grid.style.marginTop = "6px";
+      const perTx = el("input");
+      perTx.value = rawToXno(perm.autoApproveMaxRaw);
+      perTx.title = "Max XNO per auto-approved payment";
+      const daily = el("input");
+      daily.value = rawToXno(perm.dailyBudgetRaw);
+      daily.title = "Max XNO per rolling 24h";
+      const saveBtn = el("button", { text: "Save", className: "secondary sm" });
+      saveBtn.onclick = async () => {
+        try {
+          await sendUi("updateOriginPermission", {
+            origin: perm.origin,
+            autoApproveMaxRaw: xnoToRaw(perTx.value || "0").toString(),
+            dailyBudgetRaw: xnoToRaw(daily.value || "0").toString(),
+          });
+          setFeedback(`Saved limits for ${perm.origin}`);
+        } catch (err) {
+          setFeedback(err instanceof Error ? err.message : "Invalid limit", true);
+        } finally {
+          await loadAndRender();
+        }
+      };
+
+      const perTxWrap = el("div");
+      perTxWrap.style.flex = "1";
+      perTxWrap.appendChild(el("label", { text: "Per-tx XNO" }));
+      perTxWrap.appendChild(perTx);
+
+      const dailyWrap = el("div");
+      dailyWrap.style.flex = "1";
+      dailyWrap.appendChild(el("label", { text: "24h Cap XNO" }));
+      dailyWrap.appendChild(daily);
+
+      grid.appendChild(perTxWrap);
+      grid.appendChild(dailyWrap);
+      grid.appendChild(saveBtn);
+      item.appendChild(grid);
+      card.appendChild(item);
+    }
+  }
+  root.appendChild(card);
+}
+
+function renderSettingsTab(state: PublicWalletState) {
+  const card = el("div", { className: "card" });
+  card.appendChild(el("h3", { text: "Settings" }));
+
+  card.appendChild(el("label", { text: "Nano RPC URL" }));
+  const rpcInput = el("input");
+  rpcInput.value = state.settings.rpcUrl;
+  card.appendChild(rpcInput);
+
+  card.appendChild(el("label", { text: "Default Representative" }));
+  const repInput = el("input");
+  repInput.value = state.settings.defaultRepresentative;
+  card.appendChild(repInput);
+
+  card.appendChild(el("label", { text: "Auto-Lock (minutes)" }));
+  const lockInput = el("input");
+  lockInput.type = "number";
+  lockInput.min = "1";
+  lockInput.max = "1440";
+  lockInput.value = String(state.settings.autoLockMinutes);
+  card.appendChild(lockInput);
+
+  const saveBtn = el("button", { text: "Save Settings", className: "full" });
+  saveBtn.style.marginTop = "10px";
+  saveBtn.onclick = async () => {
+    try {
+      const nextRpc = rpcInput.value.trim();
+      const parsedRpc = new URL(nextRpc);
+      const originPattern = `${parsedRpc.origin}/*`;
+      if (
+        nextRpc !== "https://rpc.nano.to" &&
+        typeof chrome.permissions?.request === "function"
+      ) {
+        const granted = await chrome.permissions.request({
+          origins: [originPattern],
+        });
+        if (!granted) {
+          setFeedback("Host permission denied for custom RPC URL.", true);
+          await loadAndRender();
+          return;
+        }
+      }
+      await sendUi("updateSettings", {
+        rpcUrl: nextRpc,
+        defaultRepresentative: repInput.value.trim(),
+        autoLockMinutes: Number(lockInput.value) || 15,
+      });
+      setFeedback("Settings saved.");
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : "Save failed", true);
+    } finally {
+      await loadAndRender().catch(() => undefined);
+    }
+  };
+  card.appendChild(saveBtn);
+  root.appendChild(card);
+
+  // Backup Phrase Reveal
+  const backupCard = el("div", { className: "card" });
+  backupCard.appendChild(el("h3", { text: "Backup Recovery Phrase" }));
+  backupCard.appendChild(el("label", { text: "Enter Password to Reveal" }));
+  const pw = el("input");
+  pw.type = "password";
+  backupCard.appendChild(pw);
+  const revealOut = el("div", { className: "addr-box mono" });
+  revealOut.style.display = "none";
+  const revealBtn = el("button", {
+    text: "Reveal Phrase / Seed",
+    className: "secondary full",
+  });
+  revealBtn.style.marginTop = "8px";
+  revealBtn.onclick = async () => {
+    try {
+      const res = await sendUi<{ mnemonic?: string; seed: string }>(
+        "exportMnemonic",
+        { password: pw.value }
+      );
+      revealOut.textContent = res.mnemonic ?? `Seed: ${res.seed}`;
+      revealOut.style.display = "block";
+      pw.value = "";
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : "Wrong password", true);
+      await loadAndRender();
+    }
+  };
+  backupCard.appendChild(revealBtn);
+  backupCard.appendChild(revealOut);
+  root.appendChild(backupCard);
+}
+
+function renderDashboard(state: PublicWalletState) {
+  lockBtn.style.display = "inline-block";
+  clear(root);
+
+  renderBackupBanner();
+
+  const tabs = el("div", { className: "tabs" });
+  const defs: Array<{ id: typeof activeTab; label: string }> = [
+    { id: "home", label: "Wallet" },
+    { id: "send", label: "Send" },
+    { id: "sites", label: "Sites" },
+    { id: "settings", label: "Settings" },
+  ];
+  for (const d of defs) {
+    const t = el("button", {
+      className: d.id === activeTab ? "tab active" : "tab",
+      text: d.label,
+    });
+    t.onclick = () => {
+      activeTab = d.id;
+      setFeedback("");
+      renderDashboard(state);
+    };
+    tabs.appendChild(t);
+  }
+  root.appendChild(tabs);
+
+  if (feedbackMsg) {
+    root.appendChild(
+      el("p", {
+        className: feedbackIsError ? "error-msg" : "ok-msg",
+        text: feedbackMsg,
+      })
+    );
+  }
+
+  if (activeTab === "home") renderHomeTab(state);
+  else if (activeTab === "send") renderSendTab();
+  else if (activeTab === "sites") renderSitesTab(state);
+  else renderSettingsTab(state);
+}
+
+async function loadAndRender(autoRefresh = false) {
+  const seq = ++renderSeq;
+  try {
+    currentState = await sendUi<PublicWalletState>("getState");
+  } catch (err) {
+    clear(root);
+    root.appendChild(
+      el("p", {
+        className: "error-msg",
+        text: err instanceof Error ? err.message : "Failed to load wallet state",
+      })
+    );
+    return;
+  }
+  if (!currentState.hasWallet) {
+    renderOnboarding();
+    return;
+  }
+  if (!currentState.unlocked) {
+    renderUnlock(currentState);
+    return;
+  }
+  renderDashboard(currentState);
+  if (autoRefresh) {
+    sendUi<BalanceInfo>("refreshBalance")
+      .then((bal) => {
+        // Only re-render if state wasn't locked/changed and user is still on Wallet tab.
+        if (seq !== renderSeq || !currentState?.unlocked || activeTab !== "home") {
+          return;
+        }
+        currentState.cachedBalance = bal;
+        renderDashboard(currentState);
+      })
+      .catch(() => undefined);
+  }
+}
+
+void loadAndRender(true).catch(() => undefined);
