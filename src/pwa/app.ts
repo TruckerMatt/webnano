@@ -1,3 +1,5 @@
+import { App as CapApp } from "@capacitor/app";
+import { Capacitor } from "@capacitor/core";
 import { renderSVG } from "uqr";
 import {
   clearWorkCache,
@@ -9,6 +11,7 @@ import {
   DEFAULT_AUTO_LOCK_MINUTES,
   DEFAULT_PWA_RPC_URL,
   DEFAULT_REPRESENTATIVE,
+  DEFAULT_RPC_URL,
   POCKET_CHANGE_WARNING_XNO,
   type BalanceInfo,
 } from "../core/protocol";
@@ -43,8 +46,39 @@ import { startQrScanner, type QrScannerSession } from "./scanner";
 
 const VAULT_STORAGE_KEY = "webnano_pwa_vault_v1";
 const SETTINGS_STORAGE_KEY = "webnano_pwa_settings_v1";
+const IOS_INSTALL_DISMISSED_KEY = "webnano_ios_install_dismissed";
 const POCKET_CHANGE_WARNING_RAW = xnoToRaw(POCKET_CHANGE_WARNING_XNO);
 const HEX64_RE = /^[0-9a-fA-F]{64}$/;
+
+const isNativeApp = Capacitor.isNativePlatform();
+const isStandaloneDisplay =
+  typeof window !== "undefined" &&
+  (window.matchMedia?.("(display-mode: standalone)")?.matches === true ||
+    (navigator as { standalone?: boolean }).standalone === true);
+const isIosSafari =
+  typeof navigator !== "undefined" &&
+  /iPad|iPhone|iPod/.test(navigator.userAgent) &&
+  !/CriOS|FxiOS|EdgiOS/.test(navigator.userAgent);
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt(): Promise<void>;
+  userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
+}
+
+let deferredInstallPrompt: BeforeInstallPromptEvent | null = null;
+
+function isIosInstallHintDismissed(): boolean {
+  try {
+    return localStorage.getItem(IOS_INSTALL_DISMISSED_KEY) === "1";
+  } catch {
+    return true;
+  }
+}
+
+function defaultRpcForPlatform(): string {
+  // Capacitor serves from https://localhost where relative /rpc does not exist.
+  return isNativeApp ? DEFAULT_RPC_URL : DEFAULT_PWA_RPC_URL;
+}
 
 type TabId = "wallet" | "send" | "receive" | "settings";
 
@@ -56,7 +90,7 @@ interface PwaSettings {
 }
 
 const DEFAULT_SETTINGS: PwaSettings = {
-  rpcUrl: DEFAULT_PWA_RPC_URL,
+  rpcUrl: defaultRpcForPlatform(),
   autoLockMinutes: DEFAULT_AUTO_LOCK_MINUTES,
   autoReceive: true,
   defaultRepresentative: DEFAULT_REPRESENTATIVE,
@@ -86,11 +120,13 @@ function loadSettings(): PwaSettings {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
     if (!raw) return { ...DEFAULT_SETTINGS };
     const parsed = JSON.parse(raw) as Partial<PwaSettings>;
+    const rawRpc =
+      typeof parsed.rpcUrl === "string" && parsed.rpcUrl.trim()
+        ? parsed.rpcUrl.trim()
+        : defaultRpcForPlatform();
+    const rpcUrl = isNativeApp && rawRpc === "/rpc" ? DEFAULT_RPC_URL : rawRpc;
     return {
-      rpcUrl:
-        typeof parsed.rpcUrl === "string" && parsed.rpcUrl.trim()
-          ? parsed.rpcUrl.trim()
-          : DEFAULT_PWA_RPC_URL,
+      rpcUrl,
       autoLockMinutes:
         typeof parsed.autoLockMinutes === "number" &&
         Number.isFinite(parsed.autoLockMinutes) &&
@@ -538,6 +574,82 @@ function computeSendRaw(): bigint | null {
 // Views (100% createElement + textContent — zero raw innerHTML)
 // ---------------------------------------------------------------------------
 
+function updateInstallButton(): void {
+  const btn = document.getElementById("install-app-btn");
+  if (!btn) return;
+  const shouldShow =
+    !isNativeApp && !isStandaloneDisplay && deferredInstallPrompt !== null;
+  btn.classList.toggle("hidden", !shouldShow);
+}
+
+async function triggerInstallPrompt(): Promise<void> {
+  if (!deferredInstallPrompt) return;
+  const evt = deferredInstallPrompt;
+  deferredInstallPrompt = null;
+  updateInstallButton();
+  try {
+    await evt.prompt();
+    const choice = await evt.userChoice;
+    if (choice.outcome === "accepted") {
+      setFeedback("Installing WebNano to your device…");
+    }
+  } catch {
+    // User dismissed or browser rejected prompt
+  }
+}
+
+function buildIosInstallHint(): HTMLElement | null {
+  if (
+    !isIosSafari ||
+    isNativeApp ||
+    isStandaloneDisplay ||
+    isIosInstallHintDismissed()
+  ) {
+    return null;
+  }
+  const card = el("div", { className: "card" });
+  const row = el("div", { className: "row-between" });
+  row.appendChild(
+    el("p", {
+      className: "muted",
+      text: "Install WebNano on iOS: tap Share → Add to Home Screen.",
+    })
+  );
+  row.appendChild(
+    el("button", {
+      className: "secondary small",
+      type: "button",
+      text: "Dismiss",
+      onClick: () => {
+        try {
+          localStorage.setItem(IOS_INSTALL_DISMISSED_KEY, "1");
+        } catch {
+          // ignore
+        }
+        card.remove();
+      },
+    })
+  );
+  card.appendChild(row);
+  return card;
+}
+
+function handleDeepLinkUrl(rawUrl: string): void {
+  const parsed = parseNanoPaymentInput(rawUrl);
+  if (!parsed) return;
+  if (parsed.amountRaw) {
+    state.payRequest = { ...parsed, isPayRequest: true };
+    state.payCompleteHash = null;
+    state.payError = null;
+    render();
+    return;
+  }
+  state.sendTo = parsed.to;
+  state.sendMemo = parsed.memo ?? "";
+  state.tab = "send";
+  render();
+}
+
 function buildHeader(): HTMLElement {
   const header = el("header", { className: "app-header" });
   const brand = el("div", { className: "brand" });
@@ -549,6 +661,18 @@ function buildHeader(): HTMLElement {
   header.appendChild(brand);
 
   const actions = el("div", { className: "header-actions" });
+  const installBtn = el("button", {
+    className:
+      !isNativeApp && !isStandaloneDisplay && deferredInstallPrompt !== null
+        ? "green small"
+        : "green small hidden",
+    type: "button",
+    text: "Install App",
+    onClick: () => void triggerInstallPrompt(),
+  });
+  installBtn.id = "install-app-btn";
+  actions.appendChild(installBtn);
+
   if (state.unlockedAccount) {
     const powPill = el("span", {
       className:
@@ -1702,6 +1826,9 @@ function render(): void {
 
   root.appendChild(buildHeader());
 
+  const iosHint = buildIosInstallHint();
+  if (iosHint) root.appendChild(iosHint);
+
   const fb = buildFeedback();
   if (fb) root.appendChild(fb);
 
@@ -1739,8 +1866,36 @@ window.addEventListener("pagehide", (evt) => {
   }
 });
 
-// Register service worker for offline shell & home screen installability
-if ("serviceWorker" in navigator) {
+// 1-tap PWA install prompt (Android Chrome / Desktop Edge & Chrome)
+if (!isNativeApp) {
+  window.addEventListener("beforeinstallprompt", (evt) => {
+    evt.preventDefault();
+    deferredInstallPrompt = evt as BeforeInstallPromptEvent;
+    updateInstallButton();
+  });
+
+  window.addEventListener("appinstalled", () => {
+    deferredInstallPrompt = null;
+    updateInstallButton();
+    setFeedback("WebNano installed to your device!");
+  });
+}
+
+// Native Android/iOS nano: & xrb: deep-link handling via Capacitor App plugin
+if (isNativeApp) {
+  void CapApp.getLaunchUrl()
+    .then((launch) => {
+      if (launch?.url) handleDeepLinkUrl(launch.url);
+    })
+    .catch(() => undefined);
+
+  void CapApp.addListener("appUrlOpen", (event) => {
+    if (event?.url) handleDeepLinkUrl(event.url);
+  });
+}
+
+// Register service worker for offline shell & home screen installability (web only)
+if (!isNativeApp && "serviceWorker" in navigator) {
   window.addEventListener("load", () => {
     navigator.serviceWorker.register("/sw.js").catch(() => {
       // Ignore SW registration failure (e.g. non-secure local origin)
