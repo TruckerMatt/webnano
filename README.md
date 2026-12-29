@@ -4,6 +4,8 @@
 
 Pairs directly with **[Nano402](https://github.com/TruckerMatt/nano402)** (HTTP 402 / x402 v2 micro-paywalls).
 
+**Live Demo:** https://nano402-edge.betatestermatt.workers.dev · **Prebuilt Downloads:** [WebNano v0.1.0 (Chrome & Firefox ZIPs)](https://github.com/TruckerMatt/webnano/releases/tag/v0.1.0)
+
 ---
 
 ## Security Model
