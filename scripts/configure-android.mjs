@@ -70,15 +70,23 @@ async function main() {
     // Skip if build.gradle path differs
   }
 
-  // Copy WebNano 512px icon into generated mipmap launcher icon slots
+  // Copy WebNano 512px icon into density mipmap launcher icon slots (skip mipmap-anydpi* XML folders!)
   const iconSrc = path.join(rootDir, "dist", "pwa", "icons", "icon512.png");
   const resDir = path.join(androidDir, "app", "src", "main", "res");
   try {
     const entries = await readdir(resDir, { withFileTypes: true });
     for (const entry of entries) {
-      if (entry.isDirectory() && entry.name.startsWith("mipmap-")) {
+      if (
+        entry.isDirectory() &&
+        entry.name.startsWith("mipmap-") &&
+        !entry.name.includes("anydpi")
+      ) {
         const dir = path.join(resDir, entry.name);
-        for (const targetName of ["ic_launcher.png", "ic_launcher_round.png"]) {
+        for (const targetName of [
+          "ic_launcher.png",
+          "ic_launcher_round.png",
+          "ic_launcher_foreground.png",
+        ]) {
           await copyFile(iconSrc, path.join(dir, targetName));
         }
       }
