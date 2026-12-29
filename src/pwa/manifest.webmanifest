@@ -1,0 +1,25 @@
+{
+  "name": "WebNano Wallet",
+  "short_name": "WebNano",
+  "description": "Lightweight pocket-change Nano (XNO) web & mobile wallet with full 30-decimal raw precision, camera QR scanning, and x402 payment support.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#020617",
+  "theme_color": "#020617",
+  "icons": [
+    {
+      "src": "/icons/icon192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icons/icon512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

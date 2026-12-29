@@ -15,6 +15,8 @@
     "test:watch": "vitest"
   },
   "dependencies": {
+    "jsqr": "^1.4.0",
+    "nano-pow": "^5.2.4",
     "nanocurrency-web": "^2.0.0",
     "uqr": "^0.1.3"
   },

@@ -31,11 +31,21 @@ export interface ProcessResponse {
   error?: string;
 }
 
+export interface AccountHistoryEntry {
+  type: "send" | "receive";
+  account: string;
+  amount: string;
+  local_timestamp?: string;
+  hash: string;
+  height?: string;
+}
+
 export interface NanoWalletRpcClient {
   accountInfo(address: string): Promise<AccountInfoResponse>;
   receivable(address: string, count?: number): Promise<Record<string, ReceivableBlock>>;
   workGenerate(hash: string, subtype: BlockSubtype): Promise<string>;
   process(block: NanoStateBlock, subtype: BlockSubtype): Promise<ProcessResponse>;
+  accountHistory?(address: string, count?: number): Promise<AccountHistoryEntry[]>;
 }
 
 const ZERO_HASH = "0".repeat(64);
@@ -61,70 +71,107 @@ export interface HttpNanoWalletRpcOptions {
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   headers?: Record<string, string>;
+  /** Optional client-side PoW generator (e.g. nano-pow) tried before remote work_generate. */
+  localWorkGenerate?: (hash: string, subtype: BlockSubtype) => Promise<string>;
 }
 
 export class HttpNanoWalletRpcClient implements NanoWalletRpcClient {
+  private readonly rpcUrls: string[];
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
   private readonly headers: Record<string, string>;
+  private readonly localWorkGenerate?: (
+    hash: string,
+    subtype: BlockSubtype
+  ) => Promise<string>;
 
   constructor(
-    private readonly rpcUrl: string,
+    rpcUrl: string,
     options: HttpNanoWalletRpcOptions = {}
   ) {
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.rpcUrls = rpcUrl
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    if (this.rpcUrls.length === 0) {
+      this.rpcUrls = [rpcUrl];
+    }
+    this.fetchImpl =
+      options.fetchImpl ?? ((input, init) => fetch(input, init));
     this.timeoutMs = options.timeoutMs ?? 15_000;
     this.headers = options.headers ?? {};
+    this.localWorkGenerate = options.localWorkGenerate;
   }
 
   private async postJson<T extends Record<string, unknown>>(
     body: Record<string, unknown>
   ): Promise<T> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    let lastError: Error = new Error("Nano RPC request failed");
 
-    try {
-      const res = await this.fetchImpl(this.rpcUrl, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...this.headers,
-        },
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      });
+    for (let i = 0; i < this.rpcUrls.length; i++) {
+      const targetUrl = this.rpcUrls[i];
+      const hasFallback = i < this.rpcUrls.length - 1;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
 
-      let data: unknown;
       try {
-        data = await res.json();
-      } catch {
-        throw new Error(`Nano RPC returned invalid JSON (HTTP ${res.status})`);
-      }
+        const res = await this.fetchImpl(targetUrl, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...this.headers,
+          },
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        });
 
-      if (!res.ok) {
-        const msg =
-          typeof data === "object" &&
-          data !== null &&
-          "error" in data &&
-          typeof (data as { error?: unknown }).error === "string"
-            ? (data as { error: string }).error
-            : `Nano RPC failed with HTTP ${res.status}`;
-        throw new Error(msg);
-      }
+        let data: unknown;
+        try {
+          data = await res.json();
+        } catch {
+          lastError = new Error(`Nano RPC returned invalid JSON (HTTP ${res.status})`);
+          if (hasFallback) continue;
+          throw lastError;
+        }
 
-      if (!data || typeof data !== "object" || Array.isArray(data)) {
-        throw new Error("Nano RPC returned non-object JSON response");
-      }
+        if (!res.ok) {
+          const msg =
+            typeof data === "object" &&
+            data !== null &&
+            "error" in data &&
+            typeof (data as { error?: unknown }).error === "string"
+              ? (data as { error: string }).error
+              : `Nano RPC failed with HTTP ${res.status}`;
+          lastError = new Error(msg);
+          if (hasFallback && (res.status === 429 || res.status >= 500)) {
+            continue;
+          }
+          throw lastError;
+        }
 
-      return data as T;
-    } catch (err) {
-      if (err instanceof Error && err.name === "AbortError") {
-        throw new Error(`Nano RPC timed out after ${this.timeoutMs}ms`);
+        if (!data || typeof data !== "object" || Array.isArray(data)) {
+          lastError = new Error("Nano RPC returned non-object JSON response");
+          if (hasFallback) continue;
+          throw lastError;
+        }
+
+        return data as T;
+      } catch (err) {
+        if (err instanceof Error && err.name === "AbortError") {
+          lastError = new Error(`Nano RPC timed out after ${this.timeoutMs}ms`);
+        } else if (err instanceof Error) {
+          lastError = err;
+        } else {
+          lastError = new Error("Nano RPC network error");
+        }
+        if (hasFallback) continue;
+        throw lastError;
+      } finally {
+        clearTimeout(timer);
       }
-      throw err;
-    } finally {
-      clearTimeout(timer);
     }
+
+    throw lastError;
   }
 
   async accountInfo(address: string): Promise<AccountInfoResponse> {
@@ -225,8 +272,65 @@ export class HttpNanoWalletRpcClient implements NanoWalletRpcClient {
     return result;
   }
 
+  async accountHistory(
+    address: string,
+    count = 15
+  ): Promise<AccountHistoryEntry[]> {
+    const data = await this.postJson({
+      action: "account_history",
+      account: address,
+      count: String(count),
+    });
+
+    if (typeof data.error === "string") {
+      if (/account not found/i.test(data.error)) return [];
+      throw new Error(data.error);
+    }
+
+    const rawHistory = data.history;
+    if (!Array.isArray(rawHistory)) return [];
+
+    const out: AccountHistoryEntry[] = [];
+    for (const item of rawHistory) {
+      if (!item || typeof item !== "object") continue;
+      const obj = item as Record<string, unknown>;
+      if (
+        (obj.type === "send" || obj.type === "receive") &&
+        typeof obj.account === "string" &&
+        typeof obj.amount === "string" &&
+        UINT_RE.test(obj.amount) &&
+        typeof obj.hash === "string" &&
+        HEX64_RE.test(obj.hash)
+      ) {
+        out.push({
+          type: obj.type,
+          account: obj.account,
+          amount: obj.amount,
+          hash: obj.hash.toUpperCase(),
+          local_timestamp:
+            typeof obj.local_timestamp === "string"
+              ? obj.local_timestamp
+              : undefined,
+          height: typeof obj.height === "string" ? obj.height : undefined,
+        });
+      }
+    }
+    return out;
+  }
+
   async workGenerate(hash: string, subtype: BlockSubtype): Promise<string> {
     const reqHash = hash.toUpperCase();
+    if (this.localWorkGenerate) {
+      try {
+        const localWork = await this.localWorkGenerate(reqHash, subtype);
+        if (/^[0-9a-fA-F]{16}$/.test(localWork)) {
+          return localWork.toUpperCase();
+        }
+      } catch {
+        // Fall through to remote RPC work_generate
+      }
+    }
+
     const difficulty =
       subtype === "send" ? WORK_SEND_DIFFICULTY : WORK_RECEIVE_DIFFICULTY;
 
@@ -384,6 +488,23 @@ export class MockNanoWalletRpcClient implements NanoWalletRpcClient {
     }
     this.seq += 1;
     return this.seq.toString(16).toUpperCase().padStart(16, "0");
+  }
+
+  async accountHistory(
+    address: string,
+    count = 15
+  ): Promise<AccountHistoryEntry[]> {
+    return this.processedBlocks
+      .filter((p) => p.block.account === address)
+      .slice(-count)
+      .reverse()
+      .map((p) => ({
+        type: p.subtype === "send" ? "send" : "receive",
+        account: p.block.account,
+        amount: "0",
+        hash: p.hash,
+        local_timestamp: String(Math.floor(Date.now() / 1000)),
+      }));
   }
 
   async process(

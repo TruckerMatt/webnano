@@ -1,7 +1,9 @@
 import type { OriginPermission } from "./permissions";
 import type { NanoStateBlock } from "./rpc";
 
-export const DEFAULT_RPC_URL = "https://rpc.nano.to";
+export const DEFAULT_RPC_URL =
+  "https://rainstorm.city/api,https://app.natrium.io/api,https://rpc.nano.to";
+export const DEFAULT_PWA_RPC_URL = "/rpc";
 export const DEFAULT_REPRESENTATIVE =
   "nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3";
 export const DEFAULT_AUTO_LOCK_MINUTES = 15;

@@ -102,7 +102,7 @@ const PRE_BROADCAST_ERROR_CODES = new Set([
   "INVALID_AMOUNT",
 ]);
 
-function isSafeRpcUrl(urlStr: string): boolean {
+function isSingleSafeRpcUrl(urlStr: string): boolean {
   try {
     const parsed = new URL(urlStr);
     if (parsed.protocol === "https:") return true;
@@ -118,6 +118,15 @@ function isSafeRpcUrl(urlStr: string): boolean {
   } catch {
     return false;
   }
+}
+
+function isSafeRpcUrl(urlStr: string): boolean {
+  const parts = urlStr
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  if (parts.length === 0) return false;
+  return parts.every(isSingleSafeRpcUrl);
 }
 
 export class WebNanoController {

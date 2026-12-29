@@ -9,6 +9,7 @@ const rootDir = path.resolve(__dirname, "..");
 const distDir = path.join(rootDir, "dist");
 const chromeDir = path.join(distDir, "chrome");
 const firefoxDir = path.join(distDir, "firefox");
+const pwaDir = path.join(distDir, "pwa");
 
 // Minimal CRC32 for pure-Node PNG icon generation (zero external image dependencies).
 const CRC_TABLE = new Uint32Array(256);
@@ -130,7 +131,11 @@ function createManifest(target) {
       },
     },
     permissions: ["storage", "alarms"],
-    host_permissions: ["https://rpc.nano.to/*"],
+    host_permissions: [
+      "https://rainstorm.city/*",
+      "https://app.natrium.io/*",
+      "https://rpc.nano.to/*",
+    ],
     optional_host_permissions: [
       "https://*/*",
       "http://localhost/*",
@@ -193,7 +198,7 @@ async function bundleEntry(entry, outfile, format) {
 async function main() {
   await rm(distDir, { recursive: true, force: true });
 
-  for (const dir of [chromeDir, firefoxDir]) {
+  for (const dir of [chromeDir, firefoxDir, pwaDir]) {
     await mkdir(path.join(dir, "icons"), { recursive: true });
   }
 
@@ -203,6 +208,15 @@ async function main() {
   await bundleEntry("src/extension/inpage.ts", path.join(chromeDir, "inpage.js"), "iife");
   await bundleEntry("src/ui/popup.ts", path.join(chromeDir, "popup.js"), "iife");
   await bundleEntry("src/ui/approve.ts", path.join(chromeDir, "approve.js"), "iife");
+
+  // Bundle WebNano Web + Mobile PWA
+  await bundleEntry("src/pwa/app.ts", path.join(pwaDir, "app.js"), "esm");
+  for (const file of ["index.html", "pwa.css", "manifest.webmanifest", "sw.js", "_headers"]) {
+    await copyFile(path.join(rootDir, "src", "pwa", file), path.join(pwaDir, file));
+  }
+  for (const size of [192, 512]) {
+    await writeFile(path.join(pwaDir, "icons", `icon${size}.png`), renderIconPng(size));
+  }
 
   const staticFiles = [
     ["src/ui/popup.html", "popup.html"],
@@ -245,7 +259,7 @@ async function main() {
     "utf8"
   );
 
-  console.log("Built WebNano MV3 extensions: dist/chrome and dist/firefox");
+  console.log("Built WebNano MV3 extensions (dist/chrome, dist/firefox) and PWA (dist/pwa)");
 }
 
 main().catch((err) => {

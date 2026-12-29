@@ -1,0 +1,10 @@
+name = "webnano-wallet"
+main = "worker.ts"
+compatibility_date = "2025-01-01"
+
+[assets]
+directory = "./dist/pwa"
+binding = "ASSETS"
+
+[vars]
+NANO_RPC_URL = "https://rainstorm.city/api,https://app.natrium.io/api,https://rpc.nano.to"

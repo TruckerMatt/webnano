@@ -4,7 +4,9 @@
 
 Pairs directly with **[Nano402](https://github.com/TruckerMatt/nano402)** (HTTP 402 / x402 v2 micro-paywalls).
 
-**Live Demo:** https://nano402-edge.betatestermatt.workers.dev · **Prebuilt Downloads:** [WebNano v0.1.0 (Chrome & Firefox ZIPs)](https://github.com/TruckerMatt/webnano/releases/tag/v0.1.0)
+**Live Web / Mobile Wallet (PWA):** https://webnano-wallet.betatestermatt.workers.dev (full 30-decimal `raw` precision, client-side WebGPU/WebGL/WASM PoW, camera QR scanner, auto-receive, and 1-tap x402 payment requests)
+
+**Live Demo:** https://nano402-edge.betatestermatt.workers.dev · **Prebuilt Extension Downloads:** [WebNano v0.1.0 (Chrome & Firefox ZIPs)](https://github.com/TruckerMatt/webnano/releases/tag/v0.1.0)
 
 ---
 

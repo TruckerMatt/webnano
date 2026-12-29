@@ -96,4 +96,80 @@ describe("HttpNanoWalletRpcClient", () => {
       /timed out/i
     );
   });
+
+  it("supports multi-RPC failover, localWorkGenerate priority + fallback, accountHistory, and unbound fetch", async () => {
+    const calledUrls: string[] = [];
+    const client = new HttpNanoWalletRpcClient(
+      "https://rpc1.example, https://rpc2.example",
+      {
+        localWorkGenerate: async () => "abcdef0123456789",
+        fetchImpl: async (url, init) => {
+          calledUrls.push(String(url));
+          if (String(url).includes("rpc1")) {
+            return new Response(JSON.stringify({ error: "Rate limit" }), {
+              status: 429,
+            });
+          }
+          const body = JSON.parse(String(init?.body)) as { action?: string };
+          if (body.action === "account_history") {
+            return new Response(
+              JSON.stringify({
+                history: [
+                  {
+                    type: "receive",
+                    account: ADDR,
+                    amount: "1000",
+                    hash: "a".repeat(64),
+                    local_timestamp: "1700000000",
+                  },
+                ],
+              })
+            );
+          }
+          return new Response(JSON.stringify({ work: "1111222233334444" }));
+        },
+      }
+    );
+
+    // localWorkGenerate succeeds without hitting RPC
+    expect(await client.workGenerate("C".repeat(64), "send")).toBe(
+      "ABCDEF0123456789"
+    );
+    expect(calledUrls).toHaveLength(0);
+
+    // accountHistory fails over from rpc1 (429) -> rpc2 (200)
+    const hist = await client.accountHistory(ADDR, 5);
+    expect(hist).toHaveLength(1);
+    expect(hist[0].hash).toBe("A".repeat(64));
+    expect(calledUrls).toEqual(["https://rpc1.example", "https://rpc2.example"]);
+
+    // Falls back to remote work_generate when localWorkGenerate throws
+    const fallbackClient = new HttpNanoWalletRpcClient("https://rpc2.example", {
+      localWorkGenerate: async () => {
+        throw new Error("GPU unavailable");
+      },
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ work: "9999aaaabbbbcccc" })),
+    });
+    expect(await fallbackClient.workGenerate("C".repeat(64), "open")).toBe(
+      "9999AAAABBBBCCCC"
+    );
+
+    // Never binds global fetch to client instance
+    const origFetch = globalThis.fetch;
+    let capturedThis: unknown = "unset";
+    globalThis.fetch = function (this: unknown) {
+      capturedThis = this;
+      return Promise.resolve(
+        new Response(JSON.stringify({ error: "Account not found" }))
+      );
+    } as typeof fetch;
+    try {
+      const unbound = new HttpNanoWalletRpcClient("https://rpc.example");
+      await unbound.accountInfo(ADDR);
+      expect(capturedThis).not.toBe(unbound);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
