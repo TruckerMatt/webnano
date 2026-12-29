@@ -13,10 +13,12 @@ const ALLOWED_ACTIONS = new Set([
   "receivable",
   "block_info",
   "process",
-  "work_generate",
 ]);
 const MAX_RPC_BODY_BYTES = 32 * 1024;
+const MAX_LIST_COUNT = 50;
 const RPC_TIMEOUT_MS = 10_000;
+const RETRIABLE_RPC_ERROR_RE =
+  /rate.?limit|too many|disabled|not allowed|not supported|unavailable|timeout|timed out|overloaded|connection error|fetcherror/i;
 
 const SECURITY_HEADERS: Record<string, string> = {
   "X-Content-Type-Options": "nosniff",
@@ -39,11 +41,42 @@ function withSecurityHeaders(res: Response): Response {
   });
 }
 
+function isRetriableError(action: string, message: string): boolean {
+  if (RETRIABLE_RPC_ERROR_RE.test(message)) return true;
+  if (action === "block_info" && /block not found/i.test(message)) return true;
+  return false;
+}
+
 async function handleRpcProxy(request: Request, env: Env): Promise<Response> {
   if (request.method !== "POST") {
     return Response.json(
       { error: "Method not allowed" },
       { status: 405, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  // Enforce same-origin browser calls and JSON Content-Type (blocks cross-origin abuse / CSRF-like POSTs)
+  const reqUrl = new URL(request.url);
+  const originHeader = request.headers.get("Origin");
+  if (originHeader && originHeader !== reqUrl.origin) {
+    return Response.json(
+      { error: "Cross-origin RPC requests are not allowed" },
+      { status: 403, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+  const secFetchSite = request.headers.get("Sec-Fetch-Site");
+  if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
+    return Response.json(
+      { error: "Cross-site RPC requests are not allowed" },
+      { status: 403, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+  const contentType = request.headers.get("Content-Type") ?? "";
+  const mediaType = contentType.split(";", 1)[0].trim().toLowerCase();
+  if (mediaType !== "application/json") {
+    return Response.json(
+      { error: "Content-Type must be application/json" },
+      { status: 415, headers: { "Cache-Control": "no-store" } }
     );
   }
 
@@ -92,12 +125,37 @@ async function handleRpcProxy(request: Request, env: Env): Promise<Response> {
     );
   }
 
-  const action = (parsed as { action?: unknown }).action;
+  const bodyObj = parsed as Record<string, unknown>;
+  const action = bodyObj.action;
   if (typeof action !== "string" || !ALLOWED_ACTIONS.has(action)) {
     return Response.json(
       { error: "RPC action not allowed" },
       { status: 403, headers: { "Cache-Control": "no-store" } }
     );
+  }
+
+  // Bound list query sizes to prevent upstream amplification (default to MAX_LIST_COUNT when omitted)
+  let forwardBody = rawBody;
+  if (action === "account_history" || action === "receivable") {
+    if (bodyObj.count === undefined) {
+      bodyObj.count = String(MAX_LIST_COUNT);
+      forwardBody = JSON.stringify(bodyObj);
+    } else {
+      const countStr = String(bodyObj.count);
+      if (!/^\d+$/.test(countStr)) {
+        return Response.json(
+          { error: "count must be a positive integer" },
+          { status: 400, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+      const countNum = Number(countStr);
+      if (!Number.isFinite(countNum) || countNum < 1 || countNum > MAX_LIST_COUNT) {
+        return Response.json(
+          { error: `count must be between 1 and ${MAX_LIST_COUNT}` },
+          { status: 400, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+    }
   }
 
   const rpcUrls = (env.NANO_RPC_URL || DEFAULT_RPC_URLS)
@@ -108,33 +166,56 @@ async function handleRpcProxy(request: Request, env: Env): Promise<Response> {
   let lastStatus = 502;
   let lastError = "All upstream Nano RPC endpoints failed";
 
-  for (const rpcUrl of rpcUrls) {
+  for (let i = 0; i < rpcUrls.length; i++) {
+    const rpcUrl = rpcUrls[i];
+    const hasFallback = i < rpcUrls.length - 1;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), RPC_TIMEOUT_MS);
     try {
       const upstream = await fetch(rpcUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: rawBody,
+        body: forwardBody,
         signal: controller.signal,
       });
 
       const text = await upstream.text();
-      if (upstream.status === 429 || upstream.status >= 500) {
+      if (
+        hasFallback &&
+        (upstream.status === 401 ||
+          upstream.status === 403 ||
+          upstream.status === 408 ||
+          upstream.status === 429 ||
+          upstream.status >= 500)
+      ) {
         lastStatus = upstream.status;
         lastError = `Upstream RPC returned HTTP ${upstream.status}`;
         continue;
       }
 
-      // Validate upstream returned JSON object
+      let check: unknown;
       try {
-        const check: unknown = JSON.parse(text);
+        check = JSON.parse(text);
         if (!check || typeof check !== "object" || Array.isArray(check)) {
           lastError = "Upstream RPC returned non-object JSON";
-          continue;
+          if (hasFallback) continue;
+          return Response.json(
+            { error: lastError },
+            { status: 502, headers: { "Cache-Control": "no-store" } }
+          );
         }
       } catch {
         lastError = "Upstream RPC returned invalid JSON";
+        if (hasFallback) continue;
+        return Response.json(
+          { error: lastError },
+          { status: 502, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+
+      const errField = (check as { error?: unknown }).error;
+      if (hasFallback && typeof errField === "string" && isRetriableError(action, errField)) {
+        lastError = errField;
         continue;
       }
 

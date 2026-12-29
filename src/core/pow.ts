@@ -1,4 +1,4 @@
-import { work_generate } from "nano-pow";
+import { work_generate, work_validate } from "nano-pow";
 import type { BlockSubtype } from "./rpc";
 
 const SEND_DIFFICULTY = 0xfffffff800000000n;
@@ -15,6 +15,13 @@ function cacheKey(hash: string, subtype: BlockSubtype): string {
 
 export function clearWorkCache(): void {
   workCache.clear();
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.removeItem("NanoPowCache");
+    }
+  } catch {
+    // Ignore storage access errors (e.g. non-DOM or restricted contexts)
+  }
 }
 
 export function getCachedWork(
@@ -51,6 +58,14 @@ export async function generateLocalWork(
       throw new Error("Local Proof-of-Work returned invalid nonce");
     }
     const work = result.work.toUpperCase();
+
+    // nano-pow WASM backend can swallow errors and return 0000000000000000;
+    // always validate nonce against target difficulty before caching or returning.
+    const check = await work_validate(work, normalizedHash, { difficulty });
+    if ("error" in check || check.valid !== "1") {
+      throw new Error("Local Proof-of-Work validation failed");
+    }
+
     if (workCache.size >= MAX_CACHE_ENTRIES) {
       const oldest = workCache.keys().next().value;
       if (oldest !== undefined) workCache.delete(oldest);

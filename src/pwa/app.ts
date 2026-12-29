@@ -211,6 +211,10 @@ function formatTimeAgo(unixSec?: string): string {
 // Application State (unlocked keypair lives STRICTLY in JS memory)
 // ---------------------------------------------------------------------------
 
+const initialPayQuery = parseWebPayQuery(window.location.search);
+const initialPayRequest =
+  initialPayQuery && initialPayQuery.amountRaw ? initialPayQuery : null;
+
 const state: {
   vault: EncryptedVault | null;
   unlockedAccount: DerivedAccount | null;
@@ -254,13 +258,14 @@ const state: {
   busyReceiving: false,
   busySending: false,
   feedback: null,
-  sendTo: "",
+  sendTo: initialPayQuery && !initialPayQuery.amountRaw ? initialPayQuery.to : "",
   sendUnit: "xno",
   sendAmount: "",
-  sendMemo: "",
+  sendMemo:
+    initialPayQuery && !initialPayQuery.amountRaw ? (initialPayQuery.memo ?? "") : "",
   receiveUnit: "xno",
   receiveAmount: "",
-  payRequest: parseWebPayQuery(window.location.search),
+  payRequest: initialPayRequest,
   payCompleteHash: null,
   payError: null,
   revealedSecret: null,
@@ -269,7 +274,21 @@ const state: {
   autoLockTimer: null,
 };
 
+if (initialPayQuery && !initialPayQuery.amountRaw) {
+  state.tab = "send";
+}
+
 let activeScanner: QrScannerSession | null = null;
+let scannerSeq = 0;
+
+// Shared per-account serialization queue across all WalletService instances
+// prevents frontier forks if auto-receive and send overlap.
+const accountOpQueue = { chain: Promise.resolve() as Promise<unknown> };
+const enqueueAccountOp = <T>(fn: () => Promise<T>): Promise<T> => {
+  const next = accountOpQueue.chain.then(fn, fn);
+  accountOpQueue.chain = next.catch(() => undefined);
+  return next;
+};
 
 function createRpcClient(): HttpNanoWalletRpcClient {
   return new HttpNanoWalletRpcClient(state.settings.rpcUrl, {
@@ -280,8 +299,26 @@ function createRpcClient(): HttpNanoWalletRpcClient {
 function createWalletService(): WalletService {
   return new WalletService(
     createRpcClient(),
-    state.settings.defaultRepresentative
+    state.settings.defaultRepresentative,
+    enqueueAccountOp
   );
+}
+
+function updatePowBadge(): void {
+  const pill = document.getElementById("pow-pill");
+  if (!pill) return;
+  pill.className =
+    state.powStatus === "ready"
+      ? "pill green"
+      : state.powStatus === "computing"
+        ? "pill amber"
+        : "pill";
+  pill.textContent =
+    state.powStatus === "ready"
+      ? "PoW Ready"
+      : state.powStatus === "computing"
+        ? "PoW…"
+        : "PoW Idle";
 }
 
 function setFeedback(text: string, isError = false): void {
@@ -307,6 +344,7 @@ function bumpAutoLock(): void {
 
 function lockWallet(reason?: string): void {
   clearAutoLockTimer();
+  stopScanner();
   state.unlockedAccount = null;
   state.revealedSecret = null;
   state.backupMnemonic = null;
@@ -320,21 +358,26 @@ async function triggerPrecomputePow(account: DerivedAccount): Promise<void> {
   try {
     const rpc = createRpcClient();
     const info = await rpc.accountInfo(account.address);
+    if (info.error) {
+      state.powStatus = "idle";
+      updatePowBadge();
+      return;
+    }
     const targetHash = info.unopened ? account.publicKey : info.frontier;
     const subtype = info.unopened ? "open" : "send";
     if (getCachedWork(targetHash, subtype)) {
       state.powStatus = "ready";
-      render();
+      updatePowBadge();
       return;
     }
     state.powStatus = "computing";
-    render();
+    updatePowBadge();
     const work = await precomputeWork(targetHash, subtype);
     state.powStatus = work ? "ready" : "idle";
-    render();
+    updatePowBadge();
   } catch {
     state.powStatus = "idle";
-    render();
+    updatePowBadge();
   }
 }
 
@@ -345,7 +388,11 @@ async function refreshWallet(autoReceiveIfAllowed = false): Promise<void> {
   render();
   try {
     const rpc = createRpcClient();
-    const svc = new WalletService(rpc, state.settings.defaultRepresentative);
+    const svc = new WalletService(
+      rpc,
+      state.settings.defaultRepresentative,
+      enqueueAccountOp
+    );
     const [bal, hist] = await Promise.all([
       svc.getBalance({ address }),
       rpc.accountHistory(address, 15).catch(() => [] as AccountHistoryEntry[]),
@@ -407,24 +454,29 @@ async function receivePending(silentIfEmpty = false): Promise<void> {
 }
 
 function stopScanner(): void {
+  scannerSeq += 1;
   if (activeScanner) {
     activeScanner.stop();
     activeScanner = null;
   }
   state.scannerActive = false;
-  render();
+  renderScannerOverlay();
 }
 
 function openScanner(target: "send" | "pay"): void {
+  if (activeScanner) {
+    activeScanner.stop();
+    activeScanner = null;
+  }
+  scannerSeq += 1;
   state.scannerTarget = target;
   state.scannerActive = true;
   state.feedback = null;
-  render();
+  renderScannerOverlay();
 }
 
 function handleScannedText(rawText: string): void {
-  state.scannerActive = false;
-  activeScanner = null;
+  stopScanner();
   const parsed = parseNanoPaymentInput(rawText);
   if (!parsed) {
     setFeedback("QR code is not a valid Nano address or payment URI.", true);
@@ -512,6 +564,7 @@ function buildHeader(): HTMLElement {
             ? "PoW…"
             : "PoW Idle",
     });
+    powPill.id = "pow-pill";
     actions.appendChild(powPill);
     actions.appendChild(
       el("button", {
@@ -798,9 +851,29 @@ function buildPayRequestCard(): HTMLElement {
   card.appendChild(head);
 
   if (req.origin) {
-    card.appendChild(
-      el("p", { className: "muted", text: `Requested by: ${req.origin}` })
-    );
+    let referrerOrigin: string | null = null;
+    try {
+      if (document.referrer) referrerOrigin = new URL(document.referrer).origin;
+    } catch {
+      referrerOrigin = null;
+    }
+    if (referrerOrigin === req.origin) {
+      card.appendChild(
+        el("p", { className: "muted", text: `Requested by: ${req.origin}` })
+      );
+    } else {
+      const warnRow = el("div", { className: "row" });
+      warnRow.appendChild(
+        el("span", { className: "pill amber", text: "Unverified Origin" })
+      );
+      card.appendChild(warnRow);
+      card.appendChild(
+        el("p", {
+          className: "muted",
+          text: `Callback target (unverified — verify recipient address & amount): ${req.origin}`,
+        })
+      );
+    }
   }
   if (req.memo) {
     card.appendChild(el("p", { className: "muted", text: req.memo }));
@@ -908,8 +981,13 @@ function buildPayRequestCard(): HTMLElement {
   const confirmBtn = el("button", {
     className: "green grow",
     type: "button",
-    text: state.busySending ? "Signing & Generating PoW…" : "Confirm & Pay",
+    text: state.busySending
+      ? "Signing & Generating PoW…"
+      : state.busyReceiving
+        ? "Finishing Pending Receive…"
+        : "Confirm & Pay",
     onClick: async () => {
+      if (state.busySending || state.busyReceiving) return;
       if (!state.unlockedAccount || !req.amountRaw) return;
       bumpAutoLock();
       state.busySending = true;
@@ -922,6 +1000,11 @@ function buildPayRequestCard(): HTMLElement {
           amountRaw: BigInt(req.amountRaw),
         });
         state.payCompleteHash = sent.hash;
+        try {
+          window.history.replaceState({}, "", "/");
+        } catch {
+          // ignore history errors
+        }
         notifyOpener(
           {
             type: "webnano-pay-result",
@@ -943,7 +1026,7 @@ function buildPayRequestCard(): HTMLElement {
       }
     },
   });
-  confirmBtn.disabled = state.busySending || !req.amountRaw;
+  confirmBtn.disabled = state.busySending || state.busyReceiving || !req.amountRaw;
 
   row.appendChild(rejectBtn);
   row.appendChild(confirmBtn);
@@ -1240,13 +1323,18 @@ function buildSendTab(): HTMLElement {
   const sendBtn = el("button", {
     className: "green full",
     type: "submit",
-    text: state.busySending ? "Signing & Generating PoW…" : "Send Now",
+    text: state.busySending
+      ? "Signing & Generating PoW…"
+      : state.busyReceiving
+        ? "Finishing Pending Receive…"
+        : "Send Now",
   });
-  sendBtn.disabled = state.busySending;
+  sendBtn.disabled = state.busySending || state.busyReceiving;
   form.appendChild(sendBtn);
 
   form.onsubmit = async (e) => {
     e.preventDefault();
+    if (state.busySending || state.busyReceiving) return;
     if (!state.unlockedAccount) return;
     bumpAutoLock();
     const to = state.sendTo.trim();
@@ -1289,25 +1377,21 @@ function buildReceiveTab(): HTMLElement {
   card.appendChild(el("h2", { text: "Receive Nano (XNO)" }));
   const address = state.unlockedAccount?.address ?? state.vault?.address ?? "";
 
-  let amountRawStr = "";
-  if (state.receiveAmount.trim()) {
+  const buildCurrentReceiveUri = () => {
     try {
+      if (!state.receiveAmount.trim()) return `nano:${address}`;
       const r =
         state.receiveUnit === "raw"
           ? parseSendAmountRaw({ amountRaw: state.receiveAmount })
           : parseSendAmountRaw({ amountXno: state.receiveAmount });
-      amountRawStr = r.toString();
+      return `nano:${address}?amount=${r.toString()}`;
     } catch {
-      amountRawStr = "";
+      return `nano:${address}`;
     }
-  }
-
-  const nanoUri = amountRawStr
-    ? `nano:${address}?amount=${amountRawStr}`
-    : `nano:${address}`;
+  };
 
   const qrWrap = el("div", { className: "qr-box" });
-  qrWrap.appendChild(renderQrImg(nanoUri));
+  qrWrap.appendChild(renderQrImg(buildCurrentReceiveUri()));
   card.appendChild(qrWrap);
 
   card.appendChild(el("div", { className: "addr-box mono", text: address }));
@@ -1325,7 +1409,7 @@ function buildReceiveTab(): HTMLElement {
       className: "secondary grow",
       type: "button",
       text: "Copy URI",
-      onClick: () => void copyText(nanoUri, "Payment URI"),
+      onClick: () => void copyText(buildCurrentReceiveUri(), "Payment URI"),
     })
   );
   card.appendChild(row);
@@ -1554,7 +1638,13 @@ function buildTabBar(): HTMLElement {
   return bar;
 }
 
-function buildScannerModal(): HTMLElement {
+function renderScannerOverlay(): void {
+  const host = document.getElementById("scanner-overlay");
+  if (!host) return;
+  host.textContent = "";
+  if (!state.scannerActive) return;
+
+  const seq = scannerSeq;
   const backdrop = el("div", { className: "modal-backdrop" });
   const card = el("div", { className: "modal-card" });
   card.appendChild(el("h2", { text: "Scan Nano QR Code" }));
@@ -1563,7 +1653,10 @@ function buildScannerModal(): HTMLElement {
   video.className = "scanner-video";
   card.appendChild(video);
 
-  const errEl = el("p", { className: "muted", text: "Point camera at a Nano or Nano402 QR code." });
+  const errEl = el("p", {
+    className: "muted",
+    text: "Point camera at a Nano or Nano402 QR code.",
+  });
   card.appendChild(errEl);
 
   card.appendChild(
@@ -1575,24 +1668,31 @@ function buildScannerModal(): HTMLElement {
     })
   );
   backdrop.appendChild(card);
+  host.appendChild(backdrop);
 
-  queueMicrotask(async () => {
-    if (!state.scannerActive || activeScanner) return;
-    try {
-      activeScanner = await startQrScanner(
-        video,
-        (text) => handleScannedText(text),
-        (msg) => {
-          errEl.textContent = msg;
-        }
-      );
-    } catch (err) {
+  void startQrScanner(
+    video,
+    (text) => {
+      if (!state.scannerActive || seq !== scannerSeq) return;
+      handleScannedText(text);
+    },
+    (msg) => {
+      if (!state.scannerActive || seq !== scannerSeq) return;
+      errEl.textContent = msg;
+    }
+  )
+    .then((session) => {
+      if (!state.scannerActive || seq !== scannerSeq) {
+        session.stop();
+        return;
+      }
+      activeScanner = session;
+    })
+    .catch((err) => {
+      if (!state.scannerActive || seq !== scannerSeq) return;
       errEl.textContent =
         err instanceof Error ? err.message : "Could not start camera.";
-    }
-  });
-
-  return backdrop;
+    });
 }
 
 function render(): void {
@@ -1622,11 +1722,22 @@ function render(): void {
     else if (state.tab === "settings") root.appendChild(buildSettingsTab());
     root.appendChild(buildTabBar());
   }
-
-  if (state.scannerActive) {
-    root.appendChild(buildScannerModal());
-  }
 }
+
+window.addEventListener("pagehide", (evt) => {
+  stopScanner();
+  if (!evt.persisted && state.payRequest && !state.payCompleteHash) {
+    notifyOpener(
+      {
+        type: "webnano-pay-result",
+        reqId: state.payRequest.reqId,
+        ok: false,
+        error: "Payment window closed",
+      },
+      state.payRequest.origin
+    );
+  }
+});
 
 // Register service worker for offline shell & home screen installability
 if ("serviceWorker" in navigator) {

@@ -4,13 +4,90 @@ import {
   type SessionStoreData,
   type StorageAdapter,
 } from "../core/controller";
+import { generateLocalWork } from "../core/pow";
 import {
   WebNanoError,
   type ApprovalDecision,
   type SendParams,
   type WalletSettings,
 } from "../core/protocol";
+import { HttpNanoWalletRpcClient, type BlockSubtype } from "../core/rpc";
 import { isExtensionUiSender, validateProviderSender } from "../core/sender";
+
+let ensuringOffscreen: Promise<void> | null = null;
+
+async function ensureOffscreenDocument(): Promise<void> {
+  const offscreenApi = (
+    chrome as unknown as {
+      offscreen?: {
+        createDocument: (opts: {
+          url: string;
+          reasons: string[];
+          justification: string;
+        }) => Promise<void>;
+      };
+    }
+  ).offscreen;
+  if (!offscreenApi) {
+    throw new Error("Chrome offscreen API unavailable");
+  }
+
+  const runtimeAny = chrome.runtime as unknown as {
+    getContexts?: (filter: {
+      contextTypes: string[];
+      documentUrls: string[];
+    }) => Promise<Array<unknown>>;
+  };
+  const offscreenUrl = chrome.runtime.getURL("offscreen.html");
+  if (typeof runtimeAny.getContexts === "function") {
+    const existing = await runtimeAny.getContexts({
+      contextTypes: ["OFFSCREEN_DOCUMENT"],
+      documentUrls: [offscreenUrl],
+    });
+    if (existing.length > 0) return;
+  }
+
+  if (!ensuringOffscreen) {
+    ensuringOffscreen = offscreenApi
+      .createDocument({
+        url: "offscreen.html",
+        reasons: ["WORKERS"],
+        justification: "Compute Nano Proof-of-Work locally without remote RPC",
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/single offscreen document|already exists/i.test(msg)) {
+          throw err;
+        }
+      })
+      .finally(() => {
+        ensuringOffscreen = null;
+      });
+  }
+
+  await ensuringOffscreen;
+}
+
+async function computeExtensionWork(
+  hash: string,
+  subtype: BlockSubtype
+): Promise<string> {
+  // Firefox MV3 uses a DOM background page, so nano-pow runs directly.
+  if (typeof document !== "undefined") {
+    return generateLocalWork(hash, subtype);
+  }
+  // Chrome MV3 uses a Service Worker; delegate PoW to offscreen.html DOM document.
+  await ensureOffscreenDocument();
+  const res = (await chrome.runtime.sendMessage({
+    type: "WEBNANO_OFFSCREEN_POW",
+    hash,
+    subtype,
+  })) as { ok?: boolean; work?: string; error?: string } | undefined;
+  if (!res?.ok || !res.work) {
+    throw new Error(res?.error || "Offscreen PoW generation failed");
+  }
+  return res.work;
+}
 
 const AUTO_LOCK_ALARM = "webnano-autolock";
 const KEEPALIVE_PORT_NAME = "webnano-approval-keepalive";
@@ -125,6 +202,11 @@ const controller = new WebNanoController(chromeStorage, {
   },
   async clearAutoLock() {
     await chrome.alarms.clear(AUTO_LOCK_ALARM);
+  },
+  createRpc(rpcUrl: string) {
+    return new HttpNanoWalletRpcClient(rpcUrl, {
+      localWorkGenerate: computeExtensionWork,
+    });
   },
 });
 

@@ -113,7 +113,7 @@ function createManifest(target) {
   const base = {
     manifest_version: 3,
     name: "WebNano",
-    version: "0.1.0",
+    version: "0.1.1",
     description:
       "Lightweight pocket-change Nano (XNO) spending wallet injecting window.nano for 1-click desktop micro-payments.",
     icons: {
@@ -130,7 +130,10 @@ function createManifest(target) {
         128: "icons/icon128.png",
       },
     },
-    permissions: ["storage", "alarms"],
+    permissions: target === "chrome" ? ["storage", "alarms", "offscreen"] : ["storage", "alarms"],
+    content_security_policy: {
+      extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'",
+    },
     host_permissions: [
       "https://rainstorm.city/*",
       "https://app.natrium.io/*",
@@ -204,6 +207,8 @@ async function main() {
 
   // Bundle once into chromeDir, then copy to firefoxDir
   await bundleEntry("src/extension/background.ts", path.join(chromeDir, "background.js"), "esm");
+  await bundleEntry("src/extension/offscreen.ts", path.join(chromeDir, "offscreen.js"), "esm");
+  await copyFile(path.join(rootDir, "src", "extension", "offscreen.html"), path.join(chromeDir, "offscreen.html"));
   await bundleEntry("src/extension/content.ts", path.join(chromeDir, "content.js"), "iife");
   await bundleEntry("src/extension/inpage.ts", path.join(chromeDir, "inpage.js"), "iife");
   await bundleEntry("src/ui/popup.ts", path.join(chromeDir, "popup.js"), "iife");

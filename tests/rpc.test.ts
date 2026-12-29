@@ -171,5 +171,37 @@ describe("HttpNanoWalletRpcClient", () => {
     } finally {
       globalThis.fetch = origFetch;
     }
+
+    // Failover on HTTP 403 and retriable HTTP 200 error
+    const failUrls: string[] = [];
+    const failClient = new HttpNanoWalletRpcClient(
+      "https://r1.example,https://r2.example,https://r3.example",
+      {
+        fetchImpl: async (url) => {
+          failUrls.push(String(url));
+          if (String(url).includes("r1")) {
+            return new Response(JSON.stringify({ error: "Forbidden" }), {
+              status: 403,
+            });
+          }
+          if (String(url).includes("r2")) {
+            return new Response(JSON.stringify({ error: "RPC control is disabled" }), {
+              status: 200,
+            });
+          }
+          return new Response(JSON.stringify({ work: "aaaabbbbccccdddd" }), {
+            status: 200,
+          });
+        },
+      }
+    );
+    expect(await failClient.workGenerate("C".repeat(64), "send")).toBe(
+      "AAAABBBBCCCCDDDD"
+    );
+    expect(failUrls).toEqual([
+      "https://r1.example",
+      "https://r2.example",
+      "https://r3.example",
+    ]);
   });
 });

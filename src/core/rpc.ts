@@ -75,6 +75,20 @@ export interface HttpNanoWalletRpcOptions {
   localWorkGenerate?: (hash: string, subtype: BlockSubtype) => Promise<string>;
 }
 
+const RETRIABLE_RPC_ERROR_RE =
+  /rate.?limit|too many|disabled|not allowed|not supported|unavailable|timeout|timed out|overloaded|connection error|fetcherror/i;
+
+function isRetriableRpcPayloadError(
+  action: unknown,
+  errMessage: string
+): boolean {
+  if (RETRIABLE_RPC_ERROR_RE.test(errMessage)) return true;
+  if (action === "block_info" && /block not found/i.test(errMessage)) {
+    return true;
+  }
+  return false;
+}
+
 export class HttpNanoWalletRpcClient implements NanoWalletRpcClient {
   private readonly rpcUrls: string[];
   private readonly fetchImpl: typeof fetch;
@@ -143,7 +157,14 @@ export class HttpNanoWalletRpcClient implements NanoWalletRpcClient {
               ? (data as { error: string }).error
               : `Nano RPC failed with HTTP ${res.status}`;
           lastError = new Error(msg);
-          if (hasFallback && (res.status === 429 || res.status >= 500)) {
+          if (
+            hasFallback &&
+            (res.status === 401 ||
+              res.status === 403 ||
+              res.status === 408 ||
+              res.status === 429 ||
+              res.status >= 500)
+          ) {
             continue;
           }
           throw lastError;
@@ -153,6 +174,16 @@ export class HttpNanoWalletRpcClient implements NanoWalletRpcClient {
           lastError = new Error("Nano RPC returned non-object JSON response");
           if (hasFallback) continue;
           throw lastError;
+        }
+
+        const errField = (data as { error?: unknown }).error;
+        if (
+          hasFallback &&
+          typeof errField === "string" &&
+          isRetriableRpcPayloadError(body.action, errField)
+        ) {
+          lastError = new Error(errField);
+          continue;
         }
 
         return data as T;

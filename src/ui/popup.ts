@@ -551,20 +551,45 @@ function renderSettingsTab(state: PublicWalletState) {
 
   const saveBtn = el("button", { text: "Save Settings", className: "full" });
   saveBtn.style.marginTop = "10px";
+  const BUILT_IN_RPC_ORIGINS = new Set([
+    "https://rainstorm.city/*",
+    "https://app.natrium.io/*",
+    "https://rpc.nano.to/*",
+  ]);
+
   saveBtn.onclick = async () => {
     try {
       const nextRpc = rpcInput.value.trim();
-      const parsedRpc = new URL(nextRpc);
-      const originPattern = `${parsedRpc.origin}/*`;
+      const parts = nextRpc
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      if (parts.length === 0) {
+        throw new Error("Please enter at least one RPC URL.");
+      }
+
+      const missingOrigins: string[] = [];
+      for (const part of parts) {
+        const parsedRpc = new URL(part);
+        // Chrome MV3 match patterns forbid port numbers — use protocol + hostname.
+        const originPattern = `${parsedRpc.protocol}//${parsedRpc.hostname}/*`;
+        if (
+          !BUILT_IN_RPC_ORIGINS.has(originPattern) &&
+          !missingOrigins.includes(originPattern)
+        ) {
+          missingOrigins.push(originPattern);
+        }
+      }
+
       if (
-        nextRpc !== "https://rpc.nano.to" &&
+        missingOrigins.length > 0 &&
         typeof chrome.permissions?.request === "function"
       ) {
         const granted = await chrome.permissions.request({
-          origins: [originPattern],
+          origins: missingOrigins,
         });
         if (!granted) {
-          setFeedback("Host permission denied for custom RPC URL.", true);
+          setFeedback("Host permission denied for custom RPC URL(s).", true);
           await loadAndRender();
           return;
         }
