@@ -13,6 +13,66 @@ export interface EarlierSend {
   amountRaw: string;
   /** "rejected": nodes said no. "late": it went through after all, which the user may not know. */
   state?: "rejected" | "late";
+  search?: SearchProgress;
+}
+
+/**
+ * Which part of our own chain is known not to contain a send: from `top` down to the block it was
+ * built on, or only down to just above `next` if that is set. Blocks name their predecessor by
+ * hash, so this stays true for every chain that contains `top`.
+ */
+export interface SearchProgress {
+  top: string;
+  next?: string;
+}
+
+export interface SearchResult {
+  /** Hashes of sends that are part of the chain. */
+  landed: string[];
+  /** Hashes of sends whose place in the chain a confirmed block of ours has taken. */
+  dropped: string[];
+  /** What to store for the sends that were not found. */
+  progress: Map<string, SearchProgress>;
+  /** Set if a request failed, so that the search ended early. */
+  error?: unknown;
+}
+
+/** From this many open sends on, nothing more is signed until the user has dealt with some. */
+export const MAX_OPEN_SENDS = 100;
+
+export function assertNotTooMany(open: number): void {
+  if (open < MAX_OPEN_SENDS) return;
+  throw new WebNanoError(
+    "TOO_MANY_UNSETTLED",
+    `Nothing was sent. ${open} earlier payments failed or are unconfirmed. Open WebNano, refresh, and look at "Payments To Check" first.`
+  );
+}
+
+/**
+ * Identical payments at the same place in the chain are the same block. A node that is behind makes
+ * a new payment look like one that is already paid; claiming that hash twice would count it twice.
+ */
+export function staleFrontierError(): WebNanoError {
+  return new WebNanoError(
+    "TRY_AGAIN",
+    "Nothing was sent now: the node does not know your latest payment yet. Try again in a moment."
+  );
+}
+
+export function alreadyPaidError(hash: string): WebNanoError {
+  return new WebNanoError(
+    "ALREADY_PAID",
+    `No second payment was made. ${describeEarlierSend({ hash, state: "late" })} Send again only to pay a second time.`,
+    hash
+  );
+}
+
+export function unsettledError(send: Pick<EarlierSend, "hash" | "state">): WebNanoError {
+  return new WebNanoError(
+    "UNSETTLED_PAYMENT",
+    `Nothing was sent now. ${describeEarlierSend(send)} Paying again may pay twice.`,
+    send.hash
+  );
 }
 
 const short = (hash: string) => `block ${hash.slice(0, 16)}…`;
@@ -37,19 +97,7 @@ export function assertNotRepeated(
 ): void {
   const same = earlier.filter((e) => e.to === payment.to && e.amountRaw === payment.amountRaw);
   const paid = same.find((e) => landed.includes(e.hash));
-  if (paid) {
-    throw new WebNanoError(
-      "ALREADY_PAID",
-      `Nothing was sent now. ${describeEarlierSend({ hash: paid.hash, state: "late" })} Send again only to pay a second time.`,
-      paid.hash
-    );
-  }
+  if (paid) throw alreadyPaidError(paid.hash);
   const open = same.find((e) => !warned.has(e.hash));
-  if (open) {
-    throw new WebNanoError(
-      "UNSETTLED_PAYMENT",
-      `Nothing was sent now. ${describeEarlierSend(open)} Paying again may pay twice.`,
-      open.hash
-    );
-  }
+  if (open) throw unsettledError(open);
 }

@@ -9,7 +9,7 @@ const ZERO_HASH = "0".repeat(64);
 const HEX64_RE = /^[0-9a-fA-F]{64}$/;
 const HEX128_RE = /^[0-9a-fA-F]{128}$/;
 const UINT_RE = /^(?:0|[1-9]\d{0,38})$/;
-const LEGACY_BLOCK_TYPES = new Set(["open", "send", "receive", "change"]);
+export const LEGACY_BLOCK_TYPES = new Set(["open", "send", "receive", "change"]);
 const UINT128_MAX = (1n << 128n) - 1n;
 
 export interface VerifiedStateBlock {
@@ -29,6 +29,9 @@ export interface VerifiedFrontier {
   frontier: string;
   balance: bigint;
   representative: string;
+  previous: string;
+  /** What the node says. */
+  confirmed: boolean;
   block: NanoStateBlock;
 }
 
@@ -211,6 +214,8 @@ export async function verifyFrontierBlock(
     frontier: verified.hash,
     balance: verified.balance,
     representative: verified.representative,
+    previous: verified.previous,
+    confirmed: Boolean(info.confirmed),
     block: verified.block,
   };
 }

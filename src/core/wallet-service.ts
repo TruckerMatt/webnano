@@ -1,24 +1,33 @@
 import { block as nanoBlock } from "nanocurrency-web";
 import { computeStateBlockHash } from "./blake2b";
 import { DEFINITIVE_REJECTION_RE } from "./broadcast";
-import type { EarlierSend } from "./earlier-sends";
+import { staleFrontierError, type EarlierSend, type SearchResult } from "./earlier-sends";
 import {
   DEFAULT_REPRESENTATIVE,
   WebNanoError,
   type BalanceInfo,
   type SendResult,
 } from "./protocol";
-import { sanitizeCanonicalBlock, type NanoStateBlock, type NanoWalletRpcClient } from "./rpc";
+import {
+  sanitizeCanonicalBlock,
+  type BlockInfoResponse,
+  type NanoStateBlock,
+  type NanoWalletRpcClient,
+} from "./rpc";
 import { isValidNanoAddress, normalizeNanoAddress, rawToXno } from "./units";
 import type { DerivedAccount } from "./vault";
 import {
+  LEGACY_BLOCK_TYPES,
   verifyFrontierBlock,
   verifyReceivableSource,
   verifyStateBlock,
+  type VerifiedFrontier,
 } from "./verified-state";
 
 const ZERO_HASH = "0".repeat(64);
 const MAX_CHAIN_WALK = 64;
+/** Requests that one search for earlier sends may make; public nodes limit them per minute. */
+const MAX_SEARCH_REQUESTS = 32;
 const RECEIVE_BATCH_LIMIT = 20;
 
 export interface ReceivePendingResult {
@@ -28,6 +37,19 @@ export interface ReceivePendingResult {
   hasMore: boolean;
   /** Set if some pending blocks were received and others were skipped or failed. */
   error?: string;
+}
+
+function isLegacyBlock(contents: unknown): boolean {
+  let block = contents;
+  if (typeof block === "string") {
+    try {
+      block = JSON.parse(block);
+    } catch {
+      return false;
+    }
+  }
+  const type = (block as { type?: unknown } | null | undefined)?.type;
+  return typeof type === "string" && LEGACY_BLOCK_TYPES.has(type);
 }
 
 async function verifyBroadcastLanded(
@@ -100,13 +122,22 @@ function canonicalHash(canonical: NanoStateBlock): string {
 export interface SendOptions {
   /**
    * Awaited after signing and before the first broadcast, so the caller can store the hash of a
-   * payment whose outcome may stay unknown. If it throws, nothing is broadcast.
+   * payment whose outcome may stay unknown. If it throws, nothing is broadcast. A hash belongs to
+   * one payment only: return "earlier" if it is that of another one which is still open.
    */
-  onSigned?: (signed: { hash: string; previous: string }) => Promise<void> | void;
+  onSigned?: (signed: {
+    hash: string;
+    previous: string;
+  }) => Promise<void | "earlier"> | void | "earlier";
+  /**
+   * Awaited after an "earlier" payment was offered to the node again, with whether it is now known
+   * to be made. The new payment goes on after it, unless this throws or it was not made.
+   */
+  onEarlier?: (hash: string, landed: boolean) => Promise<void> | void;
   /** Sends that may still go through. They are looked for in the account's own chain first. */
   earlier?: () => Promise<EarlierSend[]> | EarlierSend[];
-  /** Awaited before signing, with the hashes of `earlier` sends that were found. May throw. */
-  beforeSigning?: (landed: string[]) => Promise<void> | void;
+  /** Awaited before signing, with what became of the `earlier` sends. May throw. */
+  beforeSigning?: (search: SearchResult) => Promise<void> | void;
 }
 
 export class WalletService {
@@ -295,30 +326,91 @@ export class WalletService {
   }
 
   /**
-   * Hashes of the sends that are part of the chain which ends in the verified frontier. Whatever the
-   * node says about them, a block built on that chain comes after them.
+   * Looks for sends in the chain that ends in the verified frontier, in one walk for all of them.
+   * Whatever the node says about them, a block built on that chain comes after them. Skips what an
+   * earlier search has covered, and stops after a while: the rest is for the next search.
    */
-  private async findLanded(
+  private async searchChain(
     address: string,
-    frontier: { hash: string; previous: string },
+    frontier: VerifiedFrontier,
     sends: EarlierSend[]
-  ): Promise<string[]> {
-    const landed: string[] = [];
-    let open = sends;
-    let cursor = frontier;
-    for (let i = 0; i < MAX_CHAIN_WALK; i++) {
-      if (open.some((s) => s.hash === cursor.hash)) landed.push(cursor.hash);
-      // A send can only come after the block it was built on.
-      open = open.filter((s) => s.hash !== cursor.hash && s.previous !== cursor.hash);
-      if (open.length === 0 || cursor.previous === ZERO_HASH) break;
+  ): Promise<SearchResult> {
+    const result: SearchResult = { landed: [], dropped: [], progress: new Map() };
+    interface Step {
+      sends: EarlierSend[];
+      /** The block after this one, if it was looked at. */
+      after?: { hash: string; settled: boolean };
+    }
+    const steps = new Map<string, Step>();
+    const goTo = (hash: string, send: EarlierSend, after?: Step["after"]) => {
+      const step = steps.get(hash) ?? { sends: [], after };
+      step.after ??= after;
+      step.sends.push(send);
+      steps.set(hash, step);
+    };
+    const stopAt = (send: EarlierSend, next?: string) =>
+      result.progress.set(send.hash, { top: frontier.frontier, ...(next ? { next } : {}) });
+    for (const send of sends) goTo(frontier.frontier, send);
+
+    let requests = 0;
+    for (;;) {
+      const entry = steps.entries().next().value as [string, Step] | undefined;
+      if (!entry) return result;
+      const [hash, step] = entry;
+      steps.delete(hash);
+      const open: EarlierSend[] = [];
+      for (const send of step.sends) {
+        if (hash === send.hash) {
+          result.landed.push(send.hash);
+        } else if (hash === send.previous) {
+          // Something of ours is in its place. Look again later if that is not confirmed yet.
+          if (step.after?.settled) result.dropped.push(send.hash);
+          stopAt(send, step.after?.settled === false ? step.after.hash : undefined);
+        } else if (hash === ZERO_HASH) {
+          stopAt(send);
+        } else if (hash === send.search?.top && hash !== send.search.next) {
+          if (send.search.next) goTo(send.search.next, send);
+          else stopAt(send);
+        } else {
+          open.push(send);
+        }
+      }
+      if (open.length === 0) continue;
+      if (hash === frontier.frontier) {
+        const after = { hash, settled: frontier.confirmed };
+        for (const send of open) goTo(frontier.previous, send, after);
+        continue;
+      }
+      if (requests >= MAX_SEARCH_REQUESTS || result.error !== undefined) {
+        for (const send of open) stopAt(send, hash);
+        continue;
+      }
+      requests += 1;
+      let info: BlockInfoResponse | null;
       try {
-        const info = await this.rpc.blockInfo(cursor.previous);
-        cursor = verifyStateBlock(info?.contents, cursor.previous, address);
+        info = await this.rpc.blockInfo(hash);
+      } catch (err) {
+        result.error = err;
+        for (const send of open) stopAt(send, hash);
+        continue;
+      }
+      try {
+        const own = verifyStateBlock(info?.contents, hash, address);
+        const after = { hash, settled: Boolean(info?.confirmed) };
+        for (const send of open) goTo(own.previous, send, after);
       } catch {
-        break; // for example a legacy block
+        // Not known to this node: ask again next time. Nothing of ours is before a legacy block.
+        for (const send of open) stopAt(send, isLegacyBlock(info?.contents) ? undefined : hash);
       }
     }
-    return landed;
+  }
+
+  /** Finds out what became of sends that may still go through. */
+  async findSends(address: string, sends: EarlierSend[]): Promise<SearchResult> {
+    const info = await this.rpc.accountInfo(address);
+    if (info.error || info.unopened) return { landed: [], dropped: [], progress: new Map() };
+    const frontier = await verifyFrontierBlock(this.rpc, address, info.frontier);
+    return this.searchChain(address, frontier, sends);
   }
 
   async send(
@@ -336,63 +428,82 @@ export class WalletService {
     const normalizedTo = normalizeNanoAddress(params.to);
 
     return this.enqueueFn(async () => {
-      const info = await this.rpc.accountInfo(account.address);
-      if (info.error) {
-        throw new WebNanoError("RPC_ERROR", info.error);
-      }
-      if (info.unopened) {
-        throw new WebNanoError(
-          "ACCOUNT_UNOPENED",
-          "Account has no confirmed funds yet. Receive pending XNO first."
+      for (let attempt = 1; ; attempt++) {
+        const info = await this.rpc.accountInfo(account.address);
+        if (info.error) {
+          throw new WebNanoError("RPC_ERROR", info.error);
+        }
+        if (info.unopened) {
+          throw new WebNanoError(
+            "ACCOUNT_UNOPENED",
+            "Account has no confirmed funds yet. Receive pending XNO first."
+          );
+        }
+
+        // NEVER trust account_info.balance or representative — verify signed frontier block locally!
+        const verified = await verifyFrontierBlock(
+          this.rpc,
+          account.address,
+          info.frontier
         );
-      }
+        const earlier = (await options.earlier?.()) ?? [];
+        const search = await this.searchChain(account.address, verified, earlier);
+        await options.beforeSigning?.(search);
+        if (search.error !== undefined) {
+          const reason = search.error instanceof Error ? search.error.message : "network error";
+          throw new WebNanoError(
+            "RPC_ERROR",
+            `Nothing was sent: an earlier payment could not be looked up (${reason}). Try again in a minute.`
+          );
+        }
+        if (verified.balance < params.amountRaw) {
+          throw new WebNanoError(
+            "INSUFFICIENT_BALANCE",
+            `Insufficient balance: have ${rawToXno(verified.balance)} XNO, need ${rawToXno(params.amountRaw)} XNO`
+          );
+        }
 
-      // NEVER trust account_info.balance or representative — verify signed frontier block locally!
-      const verified = await verifyFrontierBlock(
-        this.rpc,
-        account.address,
-        info.frontier
-      );
-      const earlier = (await options.earlier?.()) ?? [];
-      const landed = await this.findLanded(
-        account.address,
-        { hash: verified.frontier, previous: verified.block.previous },
-        earlier
-      );
-      await options.beforeSigning?.(landed);
-      if (verified.balance < params.amountRaw) {
-        throw new WebNanoError(
-          "INSUFFICIENT_BALANCE",
-          `Insufficient balance: have ${rawToXno(verified.balance)} XNO, need ${rawToXno(params.amountRaw)} XNO`
+        const work = await this.rpc.workGenerate(verified.frontier, "send");
+        const signed = nanoBlock.send(
+          {
+            walletBalanceRaw: verified.balance.toString(),
+            fromAddress: account.address,
+            toAddress: normalizedTo,
+            representativeAddress: verified.representative,
+            frontier: verified.frontier,
+            amountRaw: params.amountRaw.toString(),
+            work,
+          },
+          account.privateKey
         );
+
+        const canonical = sanitizeCanonicalBlock(signed);
+        const hash = canonicalHash(canonical);
+        const claim = await options.onSigned?.({ hash, previous: verified.frontier });
+        if (claim !== "earlier") {
+          await broadcastWithVerification(this.rpc, canonical, hash, "send", account.address);
+          return {
+            hash,
+            block: canonical,
+            amountRaw: params.amountRaw.toString(),
+            to: normalizedTo,
+            from: account.address,
+          };
+        }
+        // This block is an earlier payment. Settle that one first; the new one comes after it.
+        const landed = await broadcastWithVerification(
+          this.rpc,
+          canonical,
+          hash,
+          "send",
+          account.address
+        ).then(
+          () => true,
+          () => false
+        );
+        await options.onEarlier?.(hash, landed);
+        if (!landed || attempt > 1) throw staleFrontierError();
       }
-
-      const work = await this.rpc.workGenerate(verified.frontier, "send");
-      const signed = nanoBlock.send(
-        {
-          walletBalanceRaw: verified.balance.toString(),
-          fromAddress: account.address,
-          toAddress: normalizedTo,
-          representativeAddress: verified.representative,
-          frontier: verified.frontier,
-          amountRaw: params.amountRaw.toString(),
-          work,
-        },
-        account.privateKey
-      );
-
-      const canonical = sanitizeCanonicalBlock(signed);
-      const hash = canonicalHash(canonical);
-      await options.onSigned?.({ hash, previous: verified.frontier });
-      await broadcastWithVerification(this.rpc, canonical, hash, "send", account.address);
-
-      return {
-        hash,
-        block: canonical,
-        amountRaw: params.amountRaw.toString(),
-        to: normalizedTo,
-        from: account.address,
-      };
     });
   }
 }

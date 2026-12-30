@@ -219,6 +219,15 @@ function renderApproval(req: PendingApprovalView) {
     );
   }
 
+  if (req.reason === "TOO_MANY_UNSETTLED") {
+    card.appendChild(
+      el("div", {
+        className: "warn-banner",
+        text: 'Many earlier payments failed or are unconfirmed, so nothing more is sent. Open WebNano, refresh, and look at "Payments To Check" first.',
+      })
+    );
+  }
+
   // Optional auto-approve budget config
   const autoBox = el("div");
   autoBox.style.textAlign = "left";

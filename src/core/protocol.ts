@@ -1,3 +1,4 @@
+import type { SearchProgress } from "./earlier-sends";
 import type { OriginPermission } from "./permissions";
 import type { NanoStateBlock } from "./rpc";
 
@@ -45,6 +46,8 @@ export interface ActivityEntry {
   unsettled?: boolean;
   /** Frontier the unsettled send was built on. */
   previous?: string;
+  /** What is known of the chain after `previous`. */
+  search?: SearchProgress;
   /** With `unsettled`: nodes said that it is dead. They can be wrong, or lie. */
   rejected?: boolean;
   /** It went through, but only after the wallet had reported something else. */
@@ -104,7 +107,7 @@ export interface PublicWalletState {
 export interface ProviderErrorPayload {
   code: string;
   message: string;
-  /** For BROADCAST_AMBIGUOUS and BROADCAST_FAILED: hash of the signed block; look it up. */
+  /** Block to look up: the signed one, or for the codes about an earlier payment that one. */
   hash?: string;
 }
 

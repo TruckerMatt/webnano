@@ -1,4 +1,13 @@
-import { assertNotRepeated, type EarlierSend } from "./earlier-sends";
+import {
+  MAX_OPEN_SENDS,
+  alreadyPaidError,
+  assertNotRepeated,
+  assertNotTooMany,
+  staleFrontierError,
+  unsettledError,
+  type EarlierSend,
+  type SearchResult,
+} from "./earlier-sends";
 import {
   canAutoApprove,
   createDefaultOriginPermission,
@@ -45,6 +54,8 @@ export interface LocalStoreData {
   settings?: WalletSettings;
   permissions?: Record<string, OriginPermission>;
   activity?: ActivityEntry[];
+  /** Hashes of payments that were made, newest first. Outlives the activity list. */
+  paidHashes?: string[];
   cachedBalance?: BalanceInfo;
 }
 
@@ -95,6 +106,7 @@ export interface ControllerHooks {
 interface InternalPendingRequest {
   view: PendingApprovalView;
   executing?: boolean;
+  trace: SendTrace;
   /** The popup was closed during execution, so nobody can answer a failure any more. */
   abandoned?: boolean;
   execute?: (decision: ApprovalDecision) => Promise<unknown>;
@@ -103,6 +115,9 @@ interface InternalPendingRequest {
 }
 
 const MAX_ACTIVITY = 50;
+/** Limit for sends that are open but acknowledged: their hashes must not be claimed again. */
+const MAX_UNSETTLED = 200;
+const MAX_PAID_HASHES = 1000;
 
 /** A send that the user should know about before paying the same again. */
 const isOpenSend = (entry: ActivityEntry): boolean =>
@@ -113,17 +128,43 @@ const toEarlierSend = (entry: ActivityEntry): EarlierSend => ({
   previous: entry.previous,
   to: entry.counterparty ?? "",
   amountRaw: entry.amountRaw,
+  ...(entry.search ? { search: entry.search } : {}),
   ...(entry.late ? { state: "late" } : entry.rejected ? { state: "rejected" } : {}),
 });
+
+/** `late`: it went through after the wallet had reported something else. */
+function settled(entry: ActivityEntry, late: boolean): ActivityEntry {
+  const {
+    unsettled: _unsettled,
+    previous: _previous,
+    search: _search,
+    rejected: _rejected,
+    acknowledged: _acknowledged,
+    late: _late,
+    ...rest
+  } = entry;
+  return late ? { ...rest, late: true } : rest;
+}
+
+/** Blocks that a site's payment request has to do with, for a truthful answer if it ends unpaid. */
+interface SendTrace {
+  /** Signed for this request, newest last. */
+  own: string[];
+  /** Earlier payments of this site, of the same amount and to the same recipient. */
+  earlier: string[];
+}
 
 interface SendDetails extends Pick<ActivityEntry, "origin" | "autoApproved" | "memo"> {
   /** Value of `generation` when the payment was requested. */
   generation: number;
   /** Set if a person confirmed: hashes of earlier identical sends that they were told about. */
   warned?: Set<string>;
-  /** Called once a block is signed, after which the payment may happen whatever nodes say. */
-  onSigned?: () => void;
+  /** Called with the hash of a signed block, after which the payment may happen anyway. */
+  onSigned?: (hash: string) => void;
+  /** Hashes that this same request has signed before, and so may offer again. */
+  own?: readonly string[];
 }
+
 /** What the user must type to delete the vault. */
 export const RESET_CONFIRMATION = "DELETE";
 
@@ -257,9 +298,20 @@ export class WebNanoController {
     await this.withStorageLock(async () => {
       this.assertNotReset(generation);
       const next = update((await this.storage.getLocal("activity")) ?? []);
+      const known = (await this.storage.getLocal("paidHashes")) ?? [];
+      const paid = next.filter((e) => e.type === "send" && !e.unsettled).map((e) => e.hash);
+      if (paid.some((hash) => !known.includes(hash))) {
+        await this.storage.setLocal(
+          "paidHashes",
+          [...new Set([...paid, ...known])].slice(0, MAX_PAID_HASHES)
+        );
+      }
       await this.storage.setLocal(
         "activity",
-        next.filter((entry, i) => i < MAX_ACTIVITY || isOpenSend(entry))
+        next.filter(
+          (entry, i) =>
+            i < MAX_ACTIVITY || isOpenSend(entry) || (entry.unsettled && i < MAX_UNSETTLED)
+        )
       );
     });
   }
@@ -274,7 +326,6 @@ export class WebNanoController {
     return id;
   }
 
-  /** "late": it went through after the wallet had reported something else. */
   private settleActivity(
     generation: number,
     id: string,
@@ -283,15 +334,9 @@ export class WebNanoController {
     return this.updateActivity(generation, (entries) =>
       entries.map((entry) => {
         if (entry.id !== id || !entry.unsettled) return entry;
-        if (outcome === "rejected") return { ...entry, rejected: true };
-        const {
-          unsettled: _unsettled,
-          previous: _previous,
-          rejected: _rejected,
-          acknowledged: _acknowledged,
-          ...settled
-        } = entry;
-        return outcome === "late" ? { ...settled, late: true } : settled;
+        return outcome === "rejected"
+          ? { ...entry, rejected: true }
+          : settled(entry, outcome === "late");
       })
     );
   }
@@ -306,19 +351,40 @@ export class WebNanoController {
     );
   }
 
+  /** Stores what a search in our own chain found out. */
+  private applySearch(generation: number, found: SearchResult): Promise<void> {
+    return this.updateActivity(generation, (entries) =>
+      entries.map((entry) => {
+        if (!entry.unsettled) return entry;
+        if (found.landed.includes(entry.hash)) return settled(entry, true);
+        const search = found.progress.get(entry.hash);
+        return {
+          ...entry,
+          ...(search ? { search } : {}),
+          ...(found.dropped.includes(entry.hash) ? { rejected: true } : {}),
+        };
+      })
+    );
+  }
+
   /** Looks up sends whose outcome was unknown, for example after a timeout or a crash. */
   private async settleUnknownSends(svc: WalletService, address: string): Promise<void> {
     const generation = this.generation;
-    for (const entry of (await this.storage.getLocal("activity")) ?? []) {
-      if (!entry.unsettled || this.sending.has(entry.id)) continue;
-      const status = await svc.sendStatus(
-        address,
-        entry.hash,
-        entry.rejected ? undefined : entry.previous
-      );
-      if (status === "unknown") continue;
-      await this.settleActivity(generation, entry.id, status === "sent" ? "late" : "rejected");
-    }
+    const unknown = ((await this.storage.getLocal("activity")) ?? []).filter(
+      (entry) => entry.unsettled && !this.sending.has(entry.id)
+    );
+    if (unknown.length === 0) return;
+    await this.applySearch(generation, await svc.findSends(address, unknown.map(toEarlierSend)));
+  }
+
+  /** The user has read about these sends, so they no longer stand in the way of new payments. */
+  async acknowledgeSends(ids: string[]): Promise<void> {
+    await this.updateActivity(this.generation, (entries) =>
+      entries.map((entry) => {
+        if (!ids.includes(entry.id) || !isOpenSend(entry)) return entry;
+        return entry.late ? settled(entry, false) : { ...entry, acknowledged: true };
+      })
+    );
   }
 
   /**
@@ -330,7 +396,7 @@ export class WebNanoController {
     account: DerivedAccount,
     to: string,
     amountRaw: bigint,
-    { generation, warned, onSigned, ...details }: SendDetails
+    { generation, warned, onSigned, own = [], ...details }: SendDetails
   ): Promise<SendResult> {
     const svc = await this.getWalletService();
     const payment = { to, amountRaw: amountRaw.toString() };
@@ -342,17 +408,27 @@ export class WebNanoController {
         { to, amountRaw },
         {
           earlier: async () => (await this.openSends()).filter((e) => !e.late).map(toEarlierSend),
-          beforeSigning: async (landed) => {
+          beforeSigning: async (found) => {
             const open = await this.openSends(details.origin);
-            for (const entry of await this.openSends()) {
-              if (landed.includes(entry.hash)) {
-                await this.settleActivity(generation, entry.id, "late");
-              }
+            if (found.landed.length + found.progress.size > 0) {
+              await this.applySearch(generation, found);
             }
-            assertNotRepeated(open.map(toEarlierSend), payment, landed, warned ?? new Set());
+            assertNotRepeated(
+              open.map(toEarlierSend),
+              payment,
+              found.landed,
+              warned ?? new Set()
+            );
+            assertNotTooMany((await this.openSends()).length);
           },
           onSigned: async ({ hash, previous }) => {
-            // A retry at the same position is the same block, and so the same payment.
+            const same = ((await this.storage.getLocal("activity")) ?? []).find(
+              (e) => e.type === "send" && e.hash === hash
+            );
+            const paid = (await this.storage.getLocal("paidHashes")) ?? [];
+            if (paid.includes(hash) || (same && !same.unsettled)) throw staleFrontierError();
+            // Only the request that signed a block may claim it. By hand, a retry is the same payment.
+            if (same && !own.includes(hash) && (same.origin || details.origin)) return "earlier";
             const known = (entries: ActivityEntry[]) =>
               entries
                 .filter((e) => e.hash !== hash)
@@ -372,7 +448,17 @@ export class WebNanoController {
               known
             );
             this.sending.add(entryId);
-            onSigned?.();
+            onSigned?.(hash);
+            return undefined;
+          },
+          onEarlier: async (hash, landed) => {
+            const same = ((await this.storage.getLocal("activity")) ?? []).find(
+              (e) => e.type === "send" && e.hash === hash
+            );
+            if (landed && same) await this.settleActivity(generation, same.id, "late");
+            // A site does not learn about the payments of others.
+            if (details.origin && same?.origin !== details.origin) return;
+            throw landed ? alreadyPaidError(hash) : unsettledError({ hash, state: "rejected" });
           },
         }
       );
@@ -391,7 +477,8 @@ export class WebNanoController {
       await this.settleActivity(generation, entryId, "sent").catch(() => undefined);
       this.sending.delete(entryId);
     }
-    await this.refreshBalance().catch(() => undefined);
+    // The search before signing has just covered the earlier sends.
+    await this.refreshBalance(false).catch(() => undefined);
     return result;
   }
 
@@ -443,7 +530,8 @@ export class WebNanoController {
 
   private async openSingleFlightApproval(
     view: Omit<PendingApprovalView, "id" | "createdAt" | "walletLocked">,
-    execute: (decision: ApprovalDecision) => Promise<unknown>
+    execute: (decision: ApprovalDecision) => Promise<unknown>,
+    trace: SendTrace = { own: [], earlier: [] }
   ): Promise<unknown> {
     // Prevent popup-bombing DoS synchronously before any await (fixes Promise.all TOCTOU).
     if (this.openingApproval || this.pending.size > 0) {
@@ -478,7 +566,7 @@ export class WebNanoController {
     }
 
     return new Promise<unknown>((resolve, reject) => {
-      this.pending.set(id, { view: fullView, execute, resolve, reject });
+      this.pending.set(id, { view: fullView, execute, trace, resolve, reject });
       this.openingApproval = false;
       Promise.resolve()
         .then(() => this.hooks.openApprovalPopup?.(id))
@@ -524,8 +612,7 @@ export class WebNanoController {
 
     if (!decision.approved) {
       this.pending.delete(id);
-      await this.storage.setSession("pendingApproval", null);
-      req.reject(new WebNanoError("USER_REJECTED", "Request rejected by user"));
+      await this.rejectUnpaid(req, new WebNanoError("USER_REJECTED", "Request rejected by user"));
       return { ok: true };
     }
 
@@ -556,8 +643,7 @@ export class WebNanoController {
       // After an unknown outcome a second click on Approve could pay twice, so the request ends.
       if (unknown || req.abandoned) {
         this.pending.delete(id);
-        await this.storage.setSession("pendingApproval", null).catch(() => undefined);
-        req.reject(err instanceof Error ? err : new Error(String(err)));
+        await this.rejectUnpaid(req, err instanceof Error ? err : new Error(String(err)));
       }
       throw err;
     }
@@ -576,8 +662,77 @@ export class WebNanoController {
       return;
     }
     this.pending.delete(id);
-    void this.storage.setSession("pendingApproval", null).catch(() => undefined);
-    req.reject(new WebNanoError("USER_REJECTED", reason));
+    void this.rejectUnpaid(req, new WebNanoError("USER_REJECTED", reason));
+  }
+
+  /**
+   * Ends a request without a success. `reason` must not hide from the site that a block was signed
+   * for this request, or that an earlier payment of its may have been made.
+   */
+  private async rejectUnpaid(req: InternalPendingRequest, reason: Error): Promise<void> {
+    const { own, earlier } = req.trace;
+    let answer = reason;
+    const complete =
+      reason instanceof WebNanoError && reason.hash && reason.code !== "UNSETTLED_PAYMENT";
+    if (!complete && own.length + earlier.length > 0) {
+      const activity = await this.storage.getLocal("activity").catch(() => undefined);
+      const paid = [...own, ...earlier].find((hash) =>
+        activity?.some((e) => e.hash === hash && !e.unsettled)
+      );
+      const last = own[own.length - 1];
+      if (paid) {
+        answer = own.includes(paid)
+          ? new WebNanoError("ALREADY_PAID", "The payment was made.", paid)
+          : alreadyPaidError(paid);
+      } else if (last) {
+        answer = new WebNanoError(
+          "BROADCAST_AMBIGUOUS",
+          `The payment was signed and may still be made. Do not pay again before checking block ${last}.`,
+          last
+        );
+      } else {
+        answer = unsettledError({ hash: earlier[earlier.length - 1] });
+      }
+    }
+    req.reject(answer);
+    await this.storage.setSession("pendingApproval", null).catch(() => undefined);
+  }
+
+  /**
+   * For a site that got no answer, because the worker was restarted or the request took too long:
+   * the block that was signed for such a payment since then, if there is one.
+   */
+  async findSendOutcome(
+    rawOrigin: string | undefined,
+    params: unknown,
+    since: number
+  ): Promise<WebNanoError | null> {
+    const origin = normalizeHttpOrigin(rawOrigin);
+    let to: string;
+    let amountRaw: string;
+    try {
+      to = normalizeNanoAddress((params as SendParams).to);
+      amountRaw = parseSendAmountRaw(params as SendParams).toString();
+    } catch {
+      return null;
+    }
+    const entry = ((await this.storage.getLocal("activity")) ?? []).find(
+      (e) =>
+        e.type === "send" &&
+        origin &&
+        e.origin === origin &&
+        e.counterparty === to &&
+        e.amountRaw === amountRaw &&
+        e.ts >= since
+    );
+    if (!entry) return null;
+    return entry.unsettled
+      ? new WebNanoError(
+          "BROADCAST_AMBIGUOUS",
+          `The payment was signed and may have been made. Do not pay again before checking block ${entry.hash}.`,
+          entry.hash
+        )
+      : new WebNanoError("ALREADY_PAID", "The payment was made.", entry.hash);
   }
 
   async getState(): Promise<PublicWalletState> {
@@ -741,12 +896,18 @@ export class WebNanoController {
       await this.lock();
       await this.withStorageLock(() => {
         this.generation += 1;
-        return this.storage.removeLocal(["vault", "permissions", "activity", "cachedBalance"]);
+        return this.storage.removeLocal([
+          "vault",
+          "permissions",
+          "activity",
+          "paidHashes",
+          "cachedBalance",
+        ]);
       });
     });
   }
 
-  async refreshBalance(): Promise<BalanceInfo> {
+  async refreshBalance(settle = true): Promise<BalanceInfo> {
     const vault = await this.storage.getLocal("vault");
     if (!vault) {
       throw new WebNanoError("NO_WALLET", "No wallet configured");
@@ -759,7 +920,7 @@ export class WebNanoController {
       return true;
     });
     if (!current) return balance;
-    await this.settleUnknownSends(svc, vault.address);
+    if (settle) await this.settleUnknownSends(svc, vault.address);
     return balance;
   }
 
@@ -1004,8 +1165,9 @@ export class WebNanoController {
           )
           .map((e) => e.hash);
         const unsettled = repeats.length > 0;
+        const tooMany = (await this.openSends()).length >= MAX_OPEN_SENDS;
 
-        if (unlocked && existingPerm && check.allowed && !unsettled) {
+        if (unlocked && existingPerm && check.allowed && !unsettled && !tooMany) {
           const { permission, reservationId } = reserveAutoSpend(
             existingPerm,
             amountRaw,
@@ -1029,7 +1191,9 @@ export class WebNanoController {
           repeats,
           reason: unsettled
             ? "UNSETTLED_PAYMENT"
-            : !unlocked
+            : tooMany
+              ? "TOO_MANY_UNSETTLED"
+              : !unlocked
               ? "WALLET_LOCKED"
               : (check.reason ?? "AUTO_APPROVE_DISABLED"),
         };
@@ -1037,7 +1201,7 @@ export class WebNanoController {
 
       const performSend = async (
         autoApproved: boolean,
-        options: Pick<SendDetails, "warned" | "onSigned">
+        options: Pick<SendDetails, "warned" | "onSigned" | "own">
       ): Promise<SendResult> => {
         const activeAccount = await this.getUnlockedAccount();
         if (!activeAccount) {
@@ -1082,6 +1246,7 @@ export class WebNanoController {
 
       // The popup warns about these.
       const warned = new Set(reservation.repeats);
+      const trace: SendTrace = { own: [], earlier: [...reservation.repeats] };
       return this.openSingleFlightApproval(
         {
           kind: "send",
@@ -1094,7 +1259,15 @@ export class WebNanoController {
         },
         async (decision) => {
           // Execute send FIRST (fails cleanly if still locked or insufficient balance without mutating permissions).
-          const result = await performSend(false, { warned });
+          const result = await performSend(false, {
+            warned,
+            own: trace.own,
+            onSigned: (hash) => void trace.own.push(hash),
+          }).catch((err) => {
+            const hash = err instanceof WebNanoError ? err.hash : undefined;
+            if (hash && !trace.own.includes(hash)) trace.earlier.push(hash);
+            throw err;
+          });
           // The payment is made: failing now would invite a second one.
           await this.saveOriginPermissionDecision(
             origin,
@@ -1103,7 +1276,8 @@ export class WebNanoController {
             generation
           ).catch(() => undefined);
           return result;
-        }
+        },
+        trace
       );
     }
 

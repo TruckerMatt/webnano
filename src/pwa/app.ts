@@ -388,9 +388,17 @@ const guard = new PaymentGuard(unsettledSends, createWalletService, (question) =
   window.confirm(question)
 );
 
-/** Payment requests are told apart by the id that the requesting page gave them. */
-function requestKey(req: ParsedNanoPaymentRequest): string | undefined {
-  return req.reqId && req.origin ? `${req.origin} ${req.reqId}` : undefined;
+const linkKeys = new WeakMap<ParsedNanoPaymentRequest, string>();
+
+/**
+ * Payment requests are told apart by the id that the requesting page gave them. Each opening of a
+ * link without one counts as a request of its own.
+ */
+function requestKey(req: ParsedNanoPaymentRequest): string {
+  if (req.reqId && req.origin) return `${req.origin} ${req.reqId}`;
+  const key = linkKeys.get(req) ?? `link ${crypto.randomUUID()}`;
+  linkKeys.set(req, key);
+  return key;
 }
 
 function lockWallet(reason?: string): void {
@@ -1096,13 +1104,23 @@ function completePayRequest(
 
 /** Tells the requesting page that no payment is confirmed, or that it cannot be known. */
 function notifyUnpaid(req: ParsedNanoPaymentRequest, error: string): void {
+  const from = state.vault?.address;
+  const known =
+    from && req.amountRaw
+      ? guard.outcomeFor(
+          { from, to: req.to, amountRaw: BigInt(req.amountRaw), request: requestKey(req) },
+          req.origin
+        )
+      : null;
   const unknown = state.payOffered !== null || state.busySending;
   notifyOpener(
     {
       type: "webnano-pay-result",
       reqId: req.reqId,
       ok: false,
-      ...(unknown
+      ...(known
+        ? { error: known.message, code: known.code, hash: known.hash }
+        : unknown
         ? {
             error: "The payment may have been made. Check it before paying again.",
             code: "BROADCAST_AMBIGUOUS",
@@ -1467,24 +1485,35 @@ function buildWalletTab(): HTMLElement {
           }`,
         })
       );
-      if (send.state) {
-        warn.appendChild(
-          el("button", {
-            className: "secondary small",
-            type: "button",
-            text: "Got It",
-            onClick: () => {
-              guard.acknowledge(send);
-              render();
-            },
-          })
-        );
-      }
+      warn.appendChild(
+        el("button", {
+          className: "secondary small",
+          type: "button",
+          text: "Got It",
+          onClick: () => {
+            guard.acknowledge(send);
+            render();
+          },
+        })
+      );
+    }
+    if (unknown.length > 1) {
+      warn.appendChild(
+        el("button", {
+          className: "secondary full",
+          type: "button",
+          text: `Got It For All ${unknown.length}`,
+          onClick: () => {
+            for (const send of unknown) guard.acknowledge(send);
+            render();
+          },
+        })
+      );
     }
     warn.appendChild(
       el("p", {
         className: "dim",
-        text: "Tap Refresh to check again before you repeat one.",
+        text: "Tap Refresh to check again before you repeat one. Got It only stops the warning: it does not cancel a payment, and one that is not confirmed can still go through later.",
       })
     );
     wrap.appendChild(warn);

@@ -450,6 +450,65 @@ function renderHomeTab(state: PublicWalletState) {
   card.appendChild(row);
   root.appendChild(card);
 
+  // Payments To Check
+  const open = state.activity.filter((e) => (e.unsettled || e.late) && !e.acknowledged);
+  if (open.length > 0) {
+    const gotIt = (text: string, ids: string[]) => {
+      const button = el("button", { text, className: "secondary sm" });
+      button.onclick = async () => {
+        button.disabled = true;
+        try {
+          await sendUi("acknowledgeSends", { ids });
+        } catch (err) {
+          setFeedback(err instanceof Error ? err.message : "Could not be saved", true);
+        }
+        await loadAndRender();
+      };
+      return button;
+    };
+    const checkCard = el("div", { className: "card" });
+    checkCard.appendChild(el("h3", { text: "Payments To Check" }));
+    checkCard.appendChild(
+      el("p", {
+        className: "muted",
+        text: "Refresh to check again. Got It only stops the warning before you pay the same again: it does not cancel a payment, and one that is not confirmed can still go through later.",
+      })
+    );
+    const list = el("div");
+    list.style.maxHeight = "220px";
+    list.style.overflowY = "auto";
+    for (const item of open) {
+      const div = el("div", { className: "list-item" });
+      const top = el("div", { className: "space-between" });
+      top.appendChild(el("span", { text: `${formatXnoDisplay(item.amountRaw)} XNO` }));
+      top.appendChild(gotIt("Got It", [item.id]));
+      div.appendChild(top);
+      div.appendChild(
+        el("div", {
+          className: "muted",
+          text: item.late
+            ? "Went through after all"
+            : item.rejected
+              ? "Rejected, but can still go through"
+              : "Unconfirmed, may have been paid",
+        })
+      );
+      div.appendChild(
+        el("div", {
+          className: "muted mono",
+          text: `${item.origin ? `${item.origin} · ` : ""}${item.hash.slice(0, 16)}…`,
+          title: `To ${item.counterparty ?? "?"}\nBlock ${item.hash}`,
+        })
+      );
+      list.appendChild(div);
+    }
+    checkCard.appendChild(list);
+    if (open.length > 1) {
+      checkCard.appendChild(gotIt(`Got It For All ${open.length}`, open.map((e) => e.id)));
+    }
+    root.appendChild(checkCard);
+  }
+
   // Recent Activity
   const actCard = el("div", { className: "card" });
   actCard.appendChild(el("h3", { text: "Recent Activity" }));

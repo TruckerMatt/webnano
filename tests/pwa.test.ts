@@ -147,16 +147,16 @@ describe("PaymentGuard", () => {
     }
   });
 
-  it("keeps a rejected payment, asks before repeating it, and accepts the answer", async () => {
+  it("keeps a rejected payment and finds it in our own chain although the node denies it", async () => {
     const w = webWallet({ error: "Bad signature" });
     expect((await w.pay()).error.code).toBe("BROADCAST_FAILED");
     expect(w.records.list()).toMatchObject([{ state: "rejected", hash: w.ledger.sends[0].hash }]);
+    const payment = { from: ME.address, to: SHOP, amountRaw: PRICE };
+    const warned = new Set(w.records.list().map((s) => s.hash));
+    const again = await outcome(w.guard().send(ME, payment, warned));
+    expect(again.error.code).toBe("ALREADY_PAID");
     expect(await w.pay()).toMatchObject({ cleared: { kind: "stop" } });
-    expect(w.questions).toHaveLength(1);
-    expect(w.questions[0]).toMatch(/rejected, but can still go through/);
-    // The node still hides the block, but our own chain contains it.
-    w.say(true);
-    expect((await w.pay()).error.code).toBe("ALREADY_PAID");
+    expect(w.questions).toEqual([]);
     expect(w.ledger.sends).toHaveLength(1);
   });
 
@@ -169,8 +169,12 @@ describe("PaymentGuard", () => {
         reject && b.action === "process" ? { error: "Bad signature" } : undefined
       )
     );
-    let asked = 0;
-    const guard = new PaymentGuard(new UnsettledSends(memory()), () => svc, () => ++asked > 0);
+    const asked: string[] = [];
+    const guard = new PaymentGuard(
+      new UnsettledSends(memory()),
+      () => svc,
+      (q) => asked.push(q) > 0
+    );
     const payment = { from: ME.address, to: SHOP, amountRaw: PRICE };
     await outcome(guard.send(ME, payment, new Set()));
     reject = false;
@@ -178,8 +182,107 @@ describe("PaymentGuard", () => {
       const cleared = await guard.clear(payment);
       if (cleared.kind === "pay") await guard.send(ME, payment, cleared.warned);
     }
-    expect(asked).toBe(1);
+    expect(asked).toEqual([expect.stringMatching(/rejected, but can still go through/)]);
     expect(ledger.sends).toHaveLength(3);
+  });
+
+  /** An honest node that can lose blocks, lag one block behind, and counts requests. */
+  function honest() {
+    const node = { lose: false, lag: "", requests: 0 };
+    const ledger = new Ledger();
+    ledger.add(openBlock(ME, XNO));
+    const svc = new WalletService(
+      client(ledger, (body) => {
+        node.requests += 1;
+        if (node.lose && body.action === "process") return "timeout";
+        return node.lag && body.action === "account_info"
+          ? { frontier: node.lag, balance: "1", representative: SHOP }
+          : undefined;
+      })
+    );
+    const records = new UnsettledSends(memory());
+    const guard = new PaymentGuard(records, () => svc, () => true);
+    const pay = async (amountRaw: bigint, request?: string) => {
+      const payment = { from: ME.address, to: SHOP, amountRaw, request };
+      const cleared = await guard.clear(payment);
+      if (cleared.kind !== "pay") return { cleared, value: undefined, error: undefined };
+      return { cleared, ...(await outcome(guard.send(ME, payment, cleared.warned))) };
+    };
+    return { node, ledger, records, guard, pay };
+  }
+
+  it("does not make every later payment slow because of a lost one", async () => {
+    const { node, records, guard, pay } = honest();
+    node.requests = 0;
+    await pay(1n);
+    await guard.checkAll(ME.address);
+    const normal = node.requests;
+    node.lose = true;
+    await pay(99n);
+    node.lose = false;
+    for (let i = 0; i < 80; i++) {
+      node.requests = 0;
+      expect((await pay(BigInt(1000 + i))).error).toBeUndefined();
+      await guard.checkAll(ME.address);
+      expect(node.requests).toBeLessThanOrEqual(normal + 4);
+    }
+    expect(records.list()).toMatchObject([{ amountRaw: "99", state: "rejected" }]);
+  });
+
+  it("never gives two requests the same block as a success", async () => {
+    const { node, ledger, pay, guard } = honest();
+    node.lose = true;
+    const lost = await pay(PRICE, "https://shop.example a");
+    node.lose = false;
+    // At the same place in the chain, the second invoice would be the very same block.
+    const b = await pay(PRICE, "https://shop.example b");
+    expect(b.error).toMatchObject({ code: "ALREADY_PAID", hash: lost.error.hash });
+    const payment = { from: ME.address, to: SHOP, amountRaw: PRICE };
+    const outcomeOf = (id: string) =>
+      guard.outcomeFor({ ...payment, request: `https://shop.example ${id}` }, "https://shop.example");
+    expect(outcomeOf("a")).toMatchObject({ code: "ALREADY_PAID", message: "The payment was made." });
+    expect(outcomeOf("b")!.message).toMatch(/No second payment was made/);
+    expect(await pay(PRICE, "https://shop.example a")).toMatchObject({
+      cleared: { kind: "paid", hash: lost.error.hash },
+    });
+
+    // A node that is one block behind.
+    node.lag = ledger.blocks.get(lost.error.hash)!.previous.toUpperCase();
+    const month2 = await pay(PRICE, "https://shop.example month2");
+    expect(month2.error).toMatchObject({ code: "TRY_AGAIN" });
+    node.lag = "";
+    const retry = await pay(PRICE, "https://shop.example month2");
+    expect(retry.value.hash).toBe(ledger.sends[1].hash);
+    expect(ledger.sends).toHaveLength(2);
+  });
+
+  it("tells the page about a signed block when the user leaves its request", async () => {
+    const { node, guard, pay } = honest();
+    const request = "https://shop.example a";
+    const payment = { from: ME.address, to: SHOP, amountRaw: PRICE, request };
+    expect(guard.outcomeFor(payment, "https://shop.example")).toBeNull();
+    node.lose = true;
+    const lost = await pay(PRICE, request);
+    const { hash } = lost.error;
+    expect(guard.outcomeFor(payment)).toMatchObject({ code: "BROADCAST_AMBIGUOUS", hash });
+    const other = { ...payment, request: "https://shop.example b" };
+    expect(guard.outcomeFor(other, "https://shop.example")).toMatchObject({
+      code: "UNSETTLED_PAYMENT",
+      hash,
+    });
+    expect(guard.outcomeFor({ ...payment, request: "https://x.example a" }, "https://x.example")).toBeNull();
+  });
+
+  it("signs nothing more while 100 payments are open, until the user has seen them", async () => {
+    const { ledger, records, guard, pay } = honest();
+    for (let i = 0; i < 100; i++) {
+      const hash = i.toString(16).toUpperCase().padStart(64, "0");
+      records.add({ hash, previous: "F".repeat(64), from: ME.address, to: SHOP, amountRaw: "1", ts: i });
+    }
+    expect((await pay(5n)).error.code).toBe("TOO_MANY_UNSETTLED");
+    expect(ledger.sends).toEqual([]);
+    guard.acknowledge(records.list()[0]);
+    expect((await pay(5n)).error).toBeUndefined();
   });
 
   it("does not let a tab overwrite or delete a wallet that another tab stored", async () => {

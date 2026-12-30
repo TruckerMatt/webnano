@@ -239,6 +239,17 @@ function serializeError(err: unknown): { code: string; message: string } {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message !== "object") return false;
 
+  // The content script asks this when a payment request got no answer.
+  if (message.type === "WEBNANO_SEND_OUTCOME") {
+    const origin = validateProviderSender(sender, chrome.runtime.id);
+    if (!origin) return false;
+    void controller
+      .findSendOutcome(origin, message.params, Number(message.since))
+      .then((found) => sendResponse(found?.toJSON() ?? null))
+      .catch(() => sendResponse(null));
+    return true;
+  }
+
   // Website-facing requests from top-level frame content script ONLY
   if (message.type === "WEBNANO_PROVIDER_REQUEST") {
     const origin = validateProviderSender(sender, chrome.runtime.id);
@@ -314,6 +325,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             payload as unknown as SendParams,
             Array.isArray(payload.warned) ? payload.warned.map(String) : []
           );
+        case "acknowledgeSends":
+          await controller.acknowledgeSends(
+            Array.isArray(payload.ids) ? payload.ids.map(String) : []
+          );
+          return { ok: true };
         case "updateOriginPermission":
           return controller.updateOriginPermission(String(payload.origin ?? ""), {
             autoApproveMaxRaw: String(payload.autoApproveMaxRaw ?? "0"),

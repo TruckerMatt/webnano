@@ -1,4 +1,13 @@
-import { assertNotRepeated, describeEarlierSend, type EarlierSend } from "../core/earlier-sends";
+import {
+  alreadyPaidError,
+  assertNotRepeated,
+  assertNotTooMany,
+  describeEarlierSend,
+  staleFrontierError,
+  unsettledError,
+  type EarlierSend,
+  type SearchResult,
+} from "../core/earlier-sends";
 import { WebNanoError, type SendResult } from "../core/protocol";
 import { normalizeNanoAddress } from "../core/units";
 import type { DerivedAccount } from "../core/vault";
@@ -16,7 +25,9 @@ export interface UnsettledSend extends EarlierSend {
 }
 
 const KEY = "webnano_pwa_unsettled_v1";
-const MAX_RECORDS = 100;
+const PAID_KEY = "webnano_pwa_paid_v1";
+const MAX_RECORDS = 200;
+const MAX_PAID_HASHES = 1000;
 
 type Store = Pick<Storage, "getItem" | "setItem" | "removeItem">;
 
@@ -59,8 +70,34 @@ export class UnsettledSends {
     this.save(sends);
   }
 
+  apply(change: (send: UnsettledSend) => UnsettledSend): void {
+    const sends = this.list().map(change);
+    for (const s of sends) if (s.state === "late") this.addPaid(s.hash);
+    this.save(sends);
+  }
+
   update(hash: string, patch: Partial<UnsettledSend>): void {
-    this.save(this.list().map((s) => (s.hash === hash ? { ...s, ...patch } : s)));
+    this.apply((s) => (s.hash === hash ? { ...s, ...patch } : s));
+  }
+
+  private paid(): string[] {
+    try {
+      const parsed: unknown = JSON.parse(this.store.getItem(PAID_KEY) ?? "[]");
+      return Array.isArray(parsed) ? (parsed as string[]) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  /** Whether this block is a payment that was made, so that no other payment may claim it. */
+  isPaid(hash: string): boolean {
+    return this.paid().includes(hash);
+  }
+
+  addPaid(hash: string): void {
+    const paid = this.paid();
+    if (paid.includes(hash)) return;
+    this.store.setItem(PAID_KEY, JSON.stringify([hash, ...paid].slice(0, MAX_PAID_HASHES)));
   }
 
   remove(hash: string): void {
@@ -69,6 +106,7 @@ export class UnsettledSends {
 
   clear(): void {
     this.store.removeItem(KEY);
+    this.store.removeItem(PAID_KEY);
   }
 }
 
@@ -130,34 +168,80 @@ export class PaymentGuard {
     return status;
   }
 
+  /** Looks sends up in our own chain, all with one search. Records stay, as in `check`. */
+  private async search(from: string, sends: UnsettledSend[]): Promise<void> {
+    if (sends.length > 0) this.apply(await this.service().findSends(from, sends));
+  }
+
+  private apply(found: SearchResult): void {
+    this.records.apply((s) => {
+      if (s.state === "late") return s;
+      if (found.landed.includes(s.hash)) return { ...s, state: "late", acknowledged: false };
+      const search = found.progress.get(s.hash);
+      return {
+        ...s,
+        ...(search ? { search } : {}),
+        ...(found.dropped.includes(s.hash) ? { state: "rejected" } : {}),
+      };
+    });
+  }
+
   async checkAll(from: string): Promise<void> {
-    for (const send of this.records.list(from)) {
-      if (!this.running.has(send.hash)) await this.check(send);
-    }
+    await this.search(
+      from,
+      this.records.list(from).filter((s) => s.state !== "late" && !this.running.has(s.hash))
+    );
   }
 
   async clear(payment: Payment): Promise<Clearance> {
-    const warned = new Set<string>();
-    for (const earlier of this.openLike(payment)) {
-      if ((await this.check(earlier)) === "sent") {
-        this.records.remove(earlier.hash);
-        // Another request for the same price must not get this payment's hash.
-        if (payment.request !== undefined && earlier.request === payment.request) {
-          return { kind: "paid", hash: earlier.hash };
-        }
-        const text = describeEarlierSend({ hash: earlier.hash, state: "late" });
-        return {
-          kind: "stop",
-          message: `Nothing was sent now. ${text} Pay again only if you want to pay a second time.`,
-        };
-      }
-      const state = this.records.list().find((s) => s.hash === earlier.hash)?.state;
-      if (!this.confirm(`${describeEarlierSend({ hash: earlier.hash, state })} Pay again anyway?`)) {
+    const like = this.openLike(payment).filter((s) => s.state !== "late");
+    // If the search fails, the user is asked about what is known.
+    await this.search(payment.from, like).catch(() => undefined);
+    const open = this.openLike(payment);
+    const isSame = (s: UnsettledSend) =>
+      payment.request !== undefined && s.request === payment.request;
+    const late = open.filter((s) => s.state === "late");
+    const paid = late.find(isSame) ?? late[0];
+    if (paid) {
+      this.records.remove(paid.hash);
+      // Another request for the same price must not get this payment's hash.
+      if (isSame(paid)) return { kind: "paid", hash: paid.hash };
+      return {
+        kind: "stop",
+        message: `Nothing was sent now. ${describeEarlierSend(paid)} Pay again only if you want to pay a second time.`,
+      };
+    }
+    if (open.length > 0) {
+      const more = open.length > 1 ? ` There are ${open.length} such payments.` : "";
+      if (!this.confirm(`${describeEarlierSend(open[0])}${more} Pay again anyway?`)) {
         return { kind: "stop" };
       }
-      warned.add(earlier.hash);
     }
-    return { kind: "pay", warned };
+    return { kind: "pay", warned: new Set(open.map((s) => s.hash)) };
+  }
+
+  /**
+   * What the requesting page must know if the user leaves its request: a block that may have paid it,
+   * or an earlier request of that page for the same payment. `site` is the page's origin.
+   */
+  outcomeFor(payment: Payment, site?: string): WebNanoError | null {
+    const all = this.records.list(payment.from).reverse();
+    const own = all.filter((s) => payment.request !== undefined && s.request === payment.request);
+    const paid = own.find((s) => s.state === "late");
+    if (paid) return new WebNanoError("ALREADY_PAID", "The payment was made.", paid.hash);
+    if (own[0]) {
+      return new WebNanoError(
+        "BROADCAST_AMBIGUOUS",
+        "The payment may have been made. Check it before paying again.",
+        own[0].hash
+      );
+    }
+    const earlier = this.openLike(payment).filter(
+      (s) => site !== undefined && s.request?.startsWith(`${site} `)
+    );
+    const late = earlier.find((s) => s.state === "late");
+    if (late) return alreadyPaidError(late.hash);
+    return earlier[0] ? unsettledError(earlier[0]) : null;
   }
 
   /** Sends, and keeps a record of the signed block unless the payment is known to be made. */
@@ -178,12 +262,17 @@ export class PaymentGuard {
             this.records
               .list(account.address)
               .filter((s) => s.state !== "late" && !s.acknowledged && !this.running.has(s.hash)),
-          beforeSigning: (landed) => {
+          beforeSigning: (found) => {
             const like = this.openLike(payment);
-            for (const h of landed) this.records.update(h, { state: "late" });
-            assertNotRepeated(like, { to, amountRaw }, landed, warned);
+            if (found.landed.length + found.progress.size > 0) this.apply(found);
+            assertNotRepeated(like, { to, amountRaw }, found.landed, warned);
+            assertNotTooMany(this.open(account.address).length);
           },
           onSigned: (signed) => {
+            const same = this.records.list().find((s) => s.hash === signed.hash);
+            if (this.records.isPaid(signed.hash)) throw staleFrontierError();
+            // Only the request that signed a block may claim it.
+            if (same && same.request !== payment.request) return "earlier";
             for (const s of this.records.list()) if (warned.has(s.hash)) this.acknowledge(s);
             this.records.add({
               ...signed,
@@ -195,10 +284,22 @@ export class PaymentGuard {
             });
             hash = signed.hash;
             this.running.add(hash);
+            return undefined;
+          },
+          onEarlier: (earlierHash, landed) => {
+            if (!landed) throw unsettledError({ hash: earlierHash, state: "rejected" });
+            this.records.update(earlierHash, { state: "late", acknowledged: false });
+            throw alreadyPaidError(earlierHash);
           },
         }
       );
-      this.records.remove(hash);
+      // The money is gone: a full storage must not turn this into an error.
+      try {
+        this.records.addPaid(hash);
+        this.records.remove(hash);
+      } catch {
+        // The record stays and is found again later.
+      }
       return result;
     } catch (err) {
       if (hash && err instanceof WebNanoError && err.code === "BROADCAST_FAILED") {
