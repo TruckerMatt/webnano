@@ -6,6 +6,7 @@ const config: CapacitorConfig = {
   webDir: "dist/pwa",
   android: {
     allowMixedContent: false,
+    webContentsDebuggingEnabled: false,
   },
   server: {
     androidScheme: "https",
