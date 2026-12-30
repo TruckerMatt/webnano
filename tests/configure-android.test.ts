@@ -96,6 +96,7 @@ describe("configure-android patchAndroidManifest", () => {
 describe("Android release workflow", () => {
   /** The shell code of every step. */
   const scripts = workflow
+    .replaceAll("\r\n", "\n") // Git for Windows may check files out with CRLF
     .split(/^ {6}- /m)
     .map((step) => /\n {8}run: (\|\n(?: {10}.*\n?|\n)+|.*)/.exec(step)?.[1])
     .filter((run) => run !== undefined);
