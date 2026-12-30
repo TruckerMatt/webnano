@@ -1,5 +1,6 @@
 import { tools } from "nanocurrency-web";
 import { bytesToHex, computeStateBlockHash, nanoAddressToPublicKey } from "./blake2b";
+import { EPOCH_SIGNERS } from "./epoch";
 import { WebNanoError } from "./protocol";
 import type { NanoStateBlock, NanoWalletRpcClient } from "./rpc";
 import { isValidNanoAddress, normalizeNanoAddress } from "./units";
@@ -8,12 +9,7 @@ const ZERO_HASH = "0".repeat(64);
 const HEX64_RE = /^[0-9a-fA-F]{64}$/;
 const HEX128_RE = /^[0-9a-fA-F]{128}$/;
 const UINT_RE = /^(?:0|[1-9]\d{0,38})$/;
-/** Links of the network's epoch upgrade blocks, which the network signs instead of the account. */
-const EPOCH_LINKS = new Set(
-  ["epoch v1 block", "epoch v2 block"].map((s) =>
-    bytesToHex(new TextEncoder().encode(s), true).padEnd(64, "0")
-  )
-);
+const LEGACY_BLOCK_TYPES = new Set(["open", "send", "receive", "change"]);
 const UINT128_MAX = (1n << 128n) - 1n;
 
 export interface VerifiedStateBlock {
@@ -25,7 +21,7 @@ export interface VerifiedStateBlock {
   representative: string;
   balance: bigint;
   linkHex: string;
-  /** False for an epoch upgrade block, whose signature is not checked. */
+  /** False for an epoch upgrade block, which the network signed. */
   signedByAccount: boolean;
 }
 
@@ -101,8 +97,7 @@ function parseBlockObject(raw: unknown): NanoStateBlock | null {
  * Cryptographically verifies a Nano state block's canonical 176-byte BLAKE2b hash
  * and Ed25519-BLAKE2b-512 signature.
  *
- * An epoch upgrade block changes neither balance nor representative and is not signed by the
- * account. Accepting an invented one is harmless: a block built on it is invalid on the network.
+ * An epoch upgrade block is signed by the network. To build on one, also use `verifyEpochBlock`.
  */
 export function verifyStateBlock(
   rawContents: unknown,
@@ -135,8 +130,9 @@ export function verifyStateBlock(
     throw new WebNanoError("RPC_INTEGRITY_ERROR", "Invalid account public key in block");
   }
   const pkHex = bytesToHex(pkBytes, true);
-  const signedByAccount = !EPOCH_LINKS.has(block.link);
-  if (signedByAccount && !tools.verifyBlock(pkHex, block)) {
+  const signedByAccount = tools.verifyBlock(pkHex, block);
+  const epochSigner = EPOCH_SIGNERS.get(block.link);
+  if (!signedByAccount && !(epochSigner && tools.verifyBlock(epochSigner, block))) {
     throw new WebNanoError(
       "RPC_INTEGRITY_ERROR",
       `Invalid Ed25519 signature on block ${normExpectedHash}`
@@ -153,6 +149,40 @@ export function verifyStateBlock(
     linkHex: block.link,
     signedByAccount,
   };
+}
+
+/**
+ * An epoch block must leave balance and representative as they were. A legacy predecessor cannot be
+ * compared, so there the network's signature has to be enough.
+ */
+async function verifyEpochBlock(
+  rpc: NanoWalletRpcClient,
+  epoch: VerifiedStateBlock
+): Promise<void> {
+  if (epoch.signedByAccount) return;
+  const fail = () =>
+    new WebNanoError(
+      "RPC_INTEGRITY_ERROR",
+      `Unable to verify epoch block ${epoch.hash} against the block before it`
+    );
+  if (epoch.previous === ZERO_HASH) {
+    if (epoch.balance !== 0n) throw fail();
+    return;
+  }
+  let contents = (await rpc.blockInfo(epoch.previous))?.contents as unknown;
+  if (typeof contents === "string") {
+    try {
+      contents = JSON.parse(contents);
+    } catch {
+      throw fail();
+    }
+  }
+  const type = (contents as { type?: unknown } | null | undefined)?.type;
+  if (typeof type === "string" && LEGACY_BLOCK_TYPES.has(type)) return;
+  const before = verifyStateBlock(contents, epoch.previous, epoch.account);
+  if (before.balance !== epoch.balance || before.representative !== epoch.representative) {
+    throw fail();
+  }
 }
 
 /**
@@ -176,6 +206,7 @@ export async function verifyFrontierBlock(
     );
   }
   const verified = verifyStateBlock(info.contents, expectedFrontier, accountAddress);
+  await verifyEpochBlock(rpc, verified);
   return {
     frontier: verified.hash,
     balance: verified.balance,
@@ -236,6 +267,7 @@ export async function verifyReceivableSource(
     );
   }
   const prev = verifyStateBlock(prevInfo.contents, src.previous, src.account);
+  await verifyEpochBlock(rpc, prev);
   const delta = prev.balance - src.balance;
   if (delta <= 0n) {
     throw new WebNanoError(

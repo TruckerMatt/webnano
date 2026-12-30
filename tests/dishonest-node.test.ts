@@ -1,5 +1,6 @@
 import { block } from "nanocurrency-web";
-import { describe, expect, it } from "vitest";
+import { tools } from "nanocurrency-web";
+import { describe, expect, it, vi } from "vitest";
 import { bytesToHex, computeStateBlockHash } from "../src/core/blake2b";
 import { WalletService } from "../src/core/wallet-service";
 import {
@@ -15,6 +16,35 @@ import {
   type Block,
   type Node,
 } from "./helpers";
+
+const EPOCH_LINK = bytesToHex(new TextEncoder().encode("epoch v2 block"), true).padEnd(64, "0");
+/** Only the network can sign real epoch blocks, so the tests put their own key in its place. */
+vi.mock("../src/core/epoch", async () => {
+  const { wallet } = await import("nanocurrency-web"); // the same key as account(7)
+  const { publicKey } = wallet.legacyAccounts("0".repeat(60) + "BEE7", 0, 0)[0];
+  const link = Array.from("epoch v2 block", (c) => c.charCodeAt(0).toString(16))
+    .join("")
+    .toUpperCase()
+    .padEnd(64, "0");
+  return { EPOCH_SIGNERS: new Map([[link, publicKey]]) };
+});
+
+/** An epoch block for `address` signed by `signer`, which changes the balance by `extra`. */
+function epochBlock(ledger: Ledger, address: string, signer = account(7), extra = 0n): Block {
+  const previous = ledger.frontiers.get(address)!;
+  return block.send(
+    {
+      walletBalanceRaw: (ledger.balance(address) + extra).toString(),
+      fromAddress: address,
+      toAddress: tools.publicKeyToAddress(EPOCH_LINK),
+      representativeAddress: ledger.blocks.get(previous)!.representative,
+      frontier: previous,
+      amountRaw: "0",
+      work: "0",
+    },
+    signer.privateKey
+  ) as unknown as Block;
+}
 
 function setup(node?: Node, rpcUrl?: string) {
   const ledger = new Ledger();
@@ -101,16 +131,123 @@ describe("dishonest node", () => {
   });
 });
 
+describe("blocks that a node must not get past the checks", () => {
+  it("an older block of ours as the current frontier", async () => {
+    const { ledger, svc } = setup((body) =>
+      body.action === "block_info" && body.hash === ledger.frontiers.get(ME.address)
+        ? { confirmed: "true", contents: older }
+        : undefined
+    );
+    const older = ledger.blocks.get(ledger.frontiers.get(ME.address)!)!;
+    await new WalletService(client(ledger)).send(ME, { to: SHOP, amountRaw: XNO / 2n });
+    ledger.transfer(account(2), ME.address, 5n);
+    const before = ledger.blocks.size;
+    expect((await outcome(svc.send(ME, { to: SHOP, amountRaw: 1n }))).error?.code).toBe(
+      "RPC_INTEGRITY_ERROR"
+    );
+    expect((await outcome(svc.receiveAllPending(ME))).error?.code).toBe("RPC_INTEGRITY_ERROR");
+    expect(ledger.blocks.size).toBe(before);
+  });
+
+  it("a false account balance, when the block to receive is genuine", async () => {
+    let signed: Block | undefined;
+    const { ledger, svc } = setup((body) => {
+      if (body.action === "process") signed = body.block;
+      return body.action === "account_info"
+        ? { frontier: ledger.frontiers.get(ME.address)!, balance: "0", representative: SHOP }
+        : undefined;
+    });
+    ledger.transfer(account(2), ME.address, 5n);
+    await outcome(svc.receiveAllPending(ME));
+    expect(signed).toMatchObject({ balance: (XNO + 5n).toString() });
+    expect(signed!.representative).not.toBe(SHOP);
+    expect(ledger.balance(ME.address)).toBe(XNO + 5n);
+  });
+
+  it("the frontier of another account", async () => {
+    const other = account(2);
+    const { ledger, svc } = setup((body) =>
+      body.action === "account_info"
+        ? { frontier: ledger.frontiers.get(other.address)!, balance: "1", representative: SHOP }
+        : undefined
+    );
+    ledger.add(openBlock(other, 50n * XNO));
+    let signed = false;
+    const { error } = await outcome(
+      svc.send(ME, { to: SHOP, amountRaw: 1n }, { onSigned: () => void (signed = true) })
+    );
+    expect(error?.code).toBe("RPC_INTEGRITY_ERROR");
+    expect(signed).toBe(false);
+  });
+
+  it("a block that names our key but sends nothing, or takes money in", async () => {
+    let tried = false;
+    let source = "";
+    const { ledger, svc } = setup((body) => {
+      if (body.action === "process") tried = true;
+      return body.action === "receivable" ? { blocks: { [source]: "5" } } : undefined;
+    });
+    const thief = account(3);
+    const previous = ledger.add(openBlock(thief, 10n));
+    for (const amountRaw of ["0", "4"]) {
+      // Signed by the thief: like a send to us, but its balance does not go down.
+      const disguised = block.receive(
+        {
+          walletBalanceRaw: "10",
+          toAddress: thief.address,
+          representativeAddress: SHOP,
+          frontier: previous,
+          transactionHash: ME.publicKey,
+          amountRaw,
+          work: "0",
+        },
+        thief.privateKey
+      ) as unknown as Block;
+      source = computeStateBlockHash(disguised as never)!;
+      ledger.blocks.set(source, disguised);
+      expect((await outcome(svc.receiveAllPending(ME))).error?.code).toBe("RPC_INTEGRITY_ERROR");
+    }
+    expect(tried).toBe(false);
+  });
+
+  it("an epoch block that it invented, or that changes the balance", async () => {
+    for (const [signer, extra] of [
+      [account(9), 0n],
+      [account(7), 1n],
+    ] as const) {
+      const { ledger, svc } = setup();
+      ledger.add(epochBlock(ledger, ME.address, signer, extra));
+      expect((await outcome(svc.send(ME, { to: SHOP, amountRaw: 1n }))).error?.code).toBe(
+        "RPC_INTEGRITY_ERROR"
+      );
+      // As predecessor of a payment to us it would hide how much that payment is worth.
+      const wallet = setup();
+      const sender = account(3);
+      wallet.ledger.add(openBlock(sender, 10n));
+      wallet.ledger.add(epochBlock(wallet.ledger, sender.address, signer, extra));
+      wallet.ledger.transfer(sender, ME.address, 5n);
+      expect((await outcome(wallet.svc.receiveAllPending(ME))).error?.code).toBe(
+        "RPC_INTEGRITY_ERROR"
+      );
+    }
+  });
+
+  it("knows the network's real epoch signers", async () => {
+    const { EPOCH_SIGNERS } =
+      await vi.importActual<typeof import("../src/core/epoch")>("../src/core/epoch");
+    expect(EPOCH_SIGNERS.get(EPOCH_LINK)).toBe(
+      tools
+        .addressToPublicKey("nano_3qb6o6i1tkzr6jwr5s7eehfxwg9x6eemitdinbpi7u8bjjwsgqfj4wzser3x")
+        .toUpperCase()
+    );
+    expect([...EPOCH_SIGNERS.values()][0]).toBe(tools.addressToPublicKey(SHOP).toUpperCase());
+  });
+});
+
 describe("honest but unusual ledgers", () => {
   it("signs on top of an epoch upgrade block, which the network signed", async () => {
     const { ledger, svc } = setup();
-    const previous = ledger.frontiers.get(ME.address)!;
-    ledger.add({
-      ...ledger.blocks.get(previous)!,
-      previous,
-      link: bytesToHex(new TextEncoder().encode("epoch v2 block")).padEnd(64, "0"),
-      signature: "1".repeat(128),
-    });
+    ledger.add(epochBlock(ledger, ME.address));
     await svc.send(ME, { to: SHOP, amountRaw: 3n });
     ledger.transfer(account(2), ME.address, 5n);
     expect((await svc.receiveAllPending(ME)).receivedCount).toBe(1);
@@ -163,13 +300,16 @@ describe("uncertain broadcasts", () => {
     expect(ledger.sends).toEqual([expect.objectContaining({ hash, amountRaw: 1n })]);
   });
 
-  it("treats only a rejection of the block itself as final", async () => {
+  it("reports only a rejection of the block itself as failed, and names the block", async () => {
     let error = "Bad signature";
     let extra = {};
     const { svc } = setup((b) => (b.action === "process" ? { error, ...extra } : undefined));
     const code = async () =>
       (await outcome(svc.send(ME, { to: SHOP, amountRaw: 1n }))).error.code;
-    expect(await code()).toBe("BROADCAST_FAILED");
+    expect((await outcome(svc.send(ME, { to: SHOP, amountRaw: 1n }))).error).toMatchObject({
+      code: "BROADCAST_FAILED",
+      hash: expect.stringMatching(/^[0-9A-F]{64}$/),
+    });
     for (error of ["Fork", "Old block", "Gap previous block", "Account not found"]) {
       expect(await code()).toBe("BROADCAST_AMBIGUOUS");
     }
