@@ -8,6 +8,12 @@ const ZERO_HASH = "0".repeat(64);
 const HEX64_RE = /^[0-9a-fA-F]{64}$/;
 const HEX128_RE = /^[0-9a-fA-F]{128}$/;
 const UINT_RE = /^(?:0|[1-9]\d{0,38})$/;
+/** Links of the network's epoch upgrade blocks, which the network signs instead of the account. */
+const EPOCH_LINKS = new Set(
+  ["epoch v1 block", "epoch v2 block"].map((s) =>
+    bytesToHex(new TextEncoder().encode(s), true).padEnd(64, "0")
+  )
+);
 const UINT128_MAX = (1n << 128n) - 1n;
 
 export interface VerifiedStateBlock {
@@ -19,6 +25,8 @@ export interface VerifiedStateBlock {
   representative: string;
   balance: bigint;
   linkHex: string;
+  /** False for an epoch upgrade block, whose signature is not checked. */
+  signedByAccount: boolean;
 }
 
 export interface VerifiedFrontier {
@@ -92,6 +100,9 @@ function parseBlockObject(raw: unknown): NanoStateBlock | null {
 /**
  * Cryptographically verifies a Nano state block's canonical 176-byte BLAKE2b hash
  * and Ed25519-BLAKE2b-512 signature.
+ *
+ * An epoch upgrade block changes neither balance nor representative and is not signed by the
+ * account. Accepting an invented one is harmless: a block built on it is invalid on the network.
  */
 export function verifyStateBlock(
   rawContents: unknown,
@@ -124,7 +135,8 @@ export function verifyStateBlock(
     throw new WebNanoError("RPC_INTEGRITY_ERROR", "Invalid account public key in block");
   }
   const pkHex = bytesToHex(pkBytes, true);
-  if (!tools.verifyBlock(pkHex, block)) {
+  const signedByAccount = !EPOCH_LINKS.has(block.link);
+  if (signedByAccount && !tools.verifyBlock(pkHex, block)) {
     throw new WebNanoError(
       "RPC_INTEGRITY_ERROR",
       `Invalid Ed25519 signature on block ${normExpectedHash}`
@@ -139,6 +151,7 @@ export function verifyStateBlock(
     representative: block.representative,
     balance: BigInt(block.balance),
     linkHex: block.link,
+    signedByAccount,
   };
 }
 

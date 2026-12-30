@@ -141,6 +141,9 @@ const chromeStorage: StorageAdapter = {
   ) {
     await chrome.storage.local.set({ [key]: value });
   },
+  async removeLocal(keys: Array<keyof LocalStoreData>) {
+    await chrome.storage.local.remove(keys);
+  },
   async getSession<K extends keyof SessionStoreData>(key: K) {
     if (chrome.storage.session) {
       const res = await chrome.storage.session.get(key);
@@ -293,6 +296,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           return { ok: true };
         case "exportMnemonic":
           return controller.exportMnemonic(String(payload.password ?? ""));
+        case "changePassword":
+          await controller.changePassword(
+            String(payload.currentPassword ?? ""),
+            String(payload.newPassword ?? "")
+          );
+          return { ok: true };
+        case "resetWallet":
+          await controller.resetWallet(String(payload.confirmation ?? ""));
+          return { ok: true };
         case "refreshBalance":
           return controller.refreshBalance();
         case "receivePending":

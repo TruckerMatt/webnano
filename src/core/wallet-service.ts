@@ -1,5 +1,6 @@
 import { block as nanoBlock } from "nanocurrency-web";
 import { computeStateBlockHash } from "./blake2b";
+import { DEFINITIVE_REJECTION_RE } from "./broadcast";
 import {
   DEFAULT_REPRESENTATIVE,
   WebNanoError,
@@ -16,9 +17,7 @@ import {
 } from "./verified-state";
 
 const ZERO_HASH = "0".repeat(64);
-const ALREADY_PROCESSED_RE = /old block|already exists|already known/i;
-const DEFINITIVE_REJECT_RE =
-  /bad signature|bad work|insufficient|unreceivable|negative|invalid block|not found|fork/i;
+const MAX_CHAIN_WALK = 64;
 const RECEIVE_BATCH_LIMIT = 20;
 
 export interface ReceivePendingResult {
@@ -26,7 +25,7 @@ export interface ReceivePendingResult {
   totalReceivedRaw: string;
   hashes: string[];
   hasMore: boolean;
-  /** Populated if a later pending block failed after earlier blocks succeeded. */
+  /** Set if some pending blocks were received and others were skipped or failed. */
   error?: string;
 }
 
@@ -45,58 +44,55 @@ async function verifyBroadcastLanded(
   }
 }
 
+/**
+ * Broadcasts a signed block. Throws BROADCAST_FAILED only if the block cannot have been published,
+ * and BROADCAST_AMBIGUOUS (with the block hash) whenever that is not certain.
+ */
 async function broadcastWithVerification(
   rpc: NanoWalletRpcClient,
   canonical: NanoStateBlock,
+  expectedHash: string,
   subtype: "send" | "receive" | "open",
   accountAddress: string
-): Promise<{ hash: string; alreadyProcessed?: boolean }> {
-  const expectedHash = computeStateBlockHash(canonical);
-  if (!expectedHash) {
-    throw new WebNanoError("INTERNAL_ERROR", "Failed to compute canonical state block hash");
-  }
-
-  let proc: { hash?: string; error?: string };
+): Promise<void> {
+  let problem: string;
+  let rejected = false;
   try {
-    proc = await rpc.process(canonical, subtype);
+    const proc = await rpc.process(canonical, subtype);
+    if (proc.hash?.toUpperCase() === expectedHash) return;
+    problem = proc.hash
+      ? "RPC returned the hash of another block"
+      : (proc.error ?? "RPC returned no result");
+    rejected =
+      !proc.hash && !proc.uncertain && DEFINITIVE_REJECTION_RE.test(proc.error ?? "");
   } catch (err) {
-    // Lost broadcast reply: check on-chain before assuming failure!
-    if (await verifyBroadcastLanded(rpc, expectedHash, accountAddress)) {
-      return { hash: expectedHash };
-    }
-    throw new WebNanoError(
-      "BROADCAST_AMBIGUOUS",
-      `Broadcast outcome unknown for ${expectedHash}: ${err instanceof Error ? err.message : "network error"}. Check your history before retrying.`
-    );
+    problem = err instanceof Error ? err.message : "network error";
   }
-
-  if (proc.hash) {
-    if (proc.hash.toUpperCase() !== expectedHash) {
-      if (await verifyBroadcastLanded(rpc, expectedHash, accountAddress)) {
-        return { hash: expectedHash };
-      }
-      throw new WebNanoError(
-        "BROADCAST_AMBIGUOUS",
-        `RPC returned mismatched hash for ${expectedHash}. Check your history before retrying.`
-      );
-    }
-    return { hash: expectedHash };
-  }
-
-  const errMsg = proc.error ?? `Failed to process ${subtype} block`;
-  if (await verifyBroadcastLanded(rpc, expectedHash, accountAddress)) {
-    return { hash: expectedHash };
-  }
-  if (subtype !== "send" && ALREADY_PROCESSED_RE.test(errMsg)) {
-    return { hash: expectedHash, alreadyProcessed: true };
-  }
-  if (DEFINITIVE_REJECT_RE.test(errMsg) && !ALREADY_PROCESSED_RE.test(errMsg)) {
-    throw new WebNanoError("BROADCAST_FAILED", errMsg);
-  }
+  if (await verifyBroadcastLanded(rpc, expectedHash, accountAddress)) return;
+  if (rejected) throw new WebNanoError("BROADCAST_FAILED", problem);
   throw new WebNanoError(
     "BROADCAST_AMBIGUOUS",
-    `Broadcast outcome unknown for ${expectedHash}: ${errMsg}. Check your history before retrying.`
+    subtype === "send"
+      ? `The payment may have been sent (${problem}). Do not pay again before checking block ${expectedHash}.`
+      : `Receive block ${expectedHash} is not confirmed yet (${problem}). Refresh and try again.`,
+    expectedHash
   );
+}
+
+function canonicalHash(canonical: NanoStateBlock): string {
+  const hash = computeStateBlockHash(canonical);
+  if (!hash) {
+    throw new WebNanoError("INTERNAL_ERROR", "Failed to compute canonical state block hash");
+  }
+  return hash;
+}
+
+export interface SendOptions {
+  /**
+   * Awaited after signing and before the first broadcast, so the caller can store the hash of a
+   * payment whose outcome may stay unknown. If it throws, nothing is broadcast.
+   */
+  onSigned?: (signed: { hash: string; previous: string }) => Promise<void> | void;
 }
 
 export class WalletService {
@@ -192,19 +188,24 @@ export class WalletService {
 
       let totalReceived = 0n;
       const hashes: string[] = [];
+      let firstError: unknown;
 
       for (const [pendingHash] of entries) {
         const subtype = unopened ? "open" : "receive";
         const workTarget = unopened ? account.publicKey : currentFrontier;
 
+        let verifiedRec;
         try {
           // Verify source send block + sender previous block and derive amount locally!
-          const verifiedRec = await verifyReceivableSource(
-            this.rpc,
-            account.address,
-            pendingHash
-          );
+          verifiedRec = await verifyReceivableSource(this.rpc, account.address, pendingHash);
+        } catch (err) {
+          firstError ??= err;
+          // One entry that cannot be verified must not hold up the others.
+          if (err instanceof WebNanoError && err.code === "RPC_INTEGRITY_ERROR") continue;
+          break;
+        }
 
+        try {
           const work = await this.rpc.workGenerate(workTarget, subtype);
           const signed = nanoBlock.receive(
             {
@@ -218,49 +219,70 @@ export class WalletService {
             },
             account.privateKey
           );
-
           const canonical = sanitizeCanonicalBlock(signed);
-          const proc = await broadcastWithVerification(
-            this.rpc,
-            canonical,
-            subtype,
-            account.address
-          );
-          if (proc.alreadyProcessed) {
-            continue;
-          }
+          const hash = canonicalHash(canonical);
+          await broadcastWithVerification(this.rpc, canonical, hash, subtype, account.address);
 
           currentBalance += verifiedRec.amount;
-          currentFrontier = proc.hash;
+          currentFrontier = hash;
           unopened = false;
           totalReceived += verifiedRec.amount;
-          hashes.push(currentFrontier);
+          hashes.push(hash);
         } catch (err) {
-          if (hashes.length > 0) {
-            return {
-              receivedCount: hashes.length,
-              totalReceivedRaw: totalReceived.toString(),
-              hashes,
-              hasMore: true,
-              error: err instanceof Error ? err.message : "Partial receive failure",
-            };
-          }
-          throw err;
+          // Without a clear answer our own frontier is unknown, so the batch ends here. A receive
+          // can safely be tried again: a source block can only be received once.
+          firstError ??= err;
+          break;
         }
       }
 
+      if (hashes.length === 0 && firstError) throw firstError;
       return {
         receivedCount: hashes.length,
         totalReceivedRaw: totalReceived.toString(),
         hashes,
-        hasMore,
+        hasMore: hasMore || firstError !== undefined,
+        ...(firstError
+          ? { error: firstError instanceof Error ? firstError.message : "Partial receive failure" }
+          : {}),
       };
     });
   }
 
+  /**
+   * Finds out what became of a signed send. "dropped" means another block of ours was confirmed on
+   * the same `previous`, so it can never be published. A frontier that merely moved proves nothing.
+   */
+  async sendStatus(
+    address: string,
+    hash: string,
+    previous?: string
+  ): Promise<"sent" | "dropped" | "unknown"> {
+    try {
+      if (await verifyBroadcastLanded(this.rpc, hash, address)) return "sent";
+      if (!previous) return "unknown";
+      const info = await this.rpc.accountInfo(address);
+      if (info.unopened || info.error) return "unknown";
+      let cursor = info.frontier;
+      for (let i = 0; i < MAX_CHAIN_WALK && cursor !== ZERO_HASH; i++) {
+        if (cursor === hash) return "sent";
+        const block = await this.rpc.blockInfo(cursor);
+        const own = verifyStateBlock(block?.contents, cursor, address);
+        if (own.previous === previous) {
+          return own.signedByAccount && block?.confirmed ? "dropped" : "unknown";
+        }
+        cursor = own.previous;
+      }
+    } catch {
+      // Cannot be determined now
+    }
+    return "unknown";
+  }
+
   async send(
     account: DerivedAccount,
-    params: { to: string; amountRaw: bigint }
+    params: { to: string; amountRaw: bigint },
+    options: SendOptions = {}
   ): Promise<SendResult> {
     if (!isValidNanoAddress(params.to)) {
       throw new WebNanoError("INVALID_ADDRESS", "Invalid recipient Nano address");
@@ -311,15 +333,12 @@ export class WalletService {
       );
 
       const canonical = sanitizeCanonicalBlock(signed);
-      const proc = await broadcastWithVerification(
-        this.rpc,
-        canonical,
-        "send",
-        account.address
-      );
+      const hash = canonicalHash(canonical);
+      await options.onSigned?.({ hash, previous: verified.frontier });
+      await broadcastWithVerification(this.rpc, canonical, hash, "send", account.address);
 
       return {
-        hash: proc.hash,
+        hash,
         block: canonical,
         amountRaw: params.amountRaw.toString(),
         to: normalizedTo,

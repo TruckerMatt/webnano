@@ -1,5 +1,6 @@
 import { block as nanoBlock } from "nanocurrency-web";
 import { computeStateBlockHash } from "./blake2b";
+import { DEFINITIVE_REJECTION_RE } from "./broadcast";
 import { DEFAULT_REPRESENTATIVE } from "./protocol";
 
 export interface NanoStateBlock {
@@ -30,7 +31,9 @@ export interface ReceivableBlock {
 
 export interface ProcessResponse {
   hash?: string;
+  /** With `uncertain`, the block may have been published in spite of the error. */
   error?: string;
+  uncertain?: boolean;
 }
 
 export interface AccountHistoryEntry {
@@ -129,13 +132,14 @@ export class HttpNanoWalletRpcClient implements NanoWalletRpcClient {
   }
 
   private async postJson<T extends Record<string, unknown>>(
-    body: Record<string, unknown>
+    body: Record<string, unknown>,
+    rpcUrls = this.rpcUrls
   ): Promise<T> {
     let lastError: Error = new Error("Nano RPC request failed");
 
-    for (let i = 0; i < this.rpcUrls.length; i++) {
-      const targetUrl = this.rpcUrls[i];
-      const hasFallback = i < this.rpcUrls.length - 1;
+    for (let i = 0; i < rpcUrls.length; i++) {
+      const targetUrl = rpcUrls[i];
+      const hasFallback = i < rpcUrls.length - 1;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), this.timeoutMs);
 
@@ -441,24 +445,44 @@ export class HttpNanoWalletRpcClient implements NanoWalletRpcClient {
     return data.work.toUpperCase();
   }
 
+  /**
+   * Offers the block to one node after another until one accepts or definitively rejects it. Once a
+   * node gave no clear answer it may have published the block, so no later rejection settles it.
+   */
   async process(
     block: NanoStateBlock,
     subtype: BlockSubtype
   ): Promise<ProcessResponse> {
-    const data = await this.postJson({
+    const body = {
       action: "process",
       json_block: "true",
       subtype,
       block: sanitizeCanonicalBlock(block),
-    });
-
-    if (typeof data.error === "string") {
-      return { error: data.error };
+    };
+    let lastError = "Nano RPC process request failed";
+    let uncertain = false;
+    for (const url of this.rpcUrls) {
+      let data: Record<string, unknown>;
+      try {
+        data = await this.postJson(body, [url]);
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : "Nano RPC network error";
+        uncertain = true;
+        continue;
+      }
+      if (typeof data.hash === "string") return { hash: data.hash.toUpperCase() };
+      if (typeof data.error !== "string") {
+        lastError = "Nano RPC process response missing hash";
+        uncertain = true;
+        continue;
+      }
+      lastError = data.error;
+      if (data.uncertain !== true && DEFINITIVE_REJECTION_RE.test(lastError)) {
+        return uncertain ? { error: lastError, uncertain } : { error: lastError };
+      }
+      uncertain = true;
     }
-    if (typeof data.hash === "string") {
-      return { hash: data.hash.toUpperCase() };
-    }
-    return { error: "Nano RPC process response missing hash" };
+    return { error: lastError, uncertain };
   }
 }
 

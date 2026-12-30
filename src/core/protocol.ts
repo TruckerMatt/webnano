@@ -41,6 +41,10 @@ export interface ActivityEntry {
   hash: string;
   autoApproved?: boolean;
   memo?: string;
+  /** Set while it is unknown whether the network has this signed send. */
+  unsettled?: boolean;
+  /** Frontier the unsettled send was built on. */
+  previous?: string;
 }
 
 export interface WalletSettings {
@@ -94,18 +98,25 @@ export interface PublicWalletState {
 export interface ProviderErrorPayload {
   code: string;
   message: string;
+  /** For BROADCAST_AMBIGUOUS: hash of the signed block that may have been published. */
+  hash?: string;
 }
 
 export class WebNanoError extends Error {
   constructor(
     public readonly code: string,
-    message: string
+    message: string,
+    public readonly hash?: string
   ) {
     super(message);
     this.name = "WebNanoError";
   }
 
   toJSON(): ProviderErrorPayload {
-    return { code: this.code, message: this.message };
+    return {
+      code: this.code,
+      message: this.message,
+      ...(this.hash ? { hash: this.hash } : {}),
+    };
   }
 }

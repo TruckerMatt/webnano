@@ -1,4 +1,5 @@
 import type { ApprovalDecision, PendingApprovalView } from "../core/protocol";
+import { isAutoApproveOrigin } from "../core/permissions";
 import { rawToXno, xnoToRaw } from "../core/units";
 
 // Keep MV3 service worker alive while this approval popup is open
@@ -209,6 +210,15 @@ function renderApproval(req: PendingApprovalView) {
     );
   }
 
+  if (req.reason === "UNSETTLED_PAYMENT") {
+    card.appendChild(
+      el("div", {
+        className: "warn-banner",
+        text: "An earlier payment of the same amount to this recipient may have gone through. Refresh your wallet and check Recent Activity before you pay again.",
+      })
+    );
+  }
+
   // Optional auto-approve budget config
   const autoBox = el("div");
   autoBox.style.textAlign = "left";
@@ -248,7 +258,7 @@ function renderApproval(req: PendingApprovalView) {
   autoCheck.onchange = () => {
     limitsArea.style.display = autoCheck.checked ? "block" : "none";
   };
-  card.appendChild(autoBox);
+  if (isAutoApproveOrigin(req.origin)) card.appendChild(autoBox);
 
   // Dynamic unlock section (shown initially if locked OR if auto-lock fired mid-review)
   const unlockBox = el("div");
@@ -334,6 +344,14 @@ function renderApproval(req: PendingApprovalView) {
         unlockBox.style.display = "block";
       }
       errEl.textContent = uiErr.message || "Failed";
+      if (uiErr.code === "BROADCAST_AMBIGUOUS" || uiErr.code === "REQUEST_NOT_FOUND") {
+        // The request is over: offering Approve again could pay twice.
+        approveBtn.remove();
+        rejectBtn.textContent = "Close";
+        rejectBtn.disabled = false;
+        rejectBtn.onclick = () => window.close();
+        return;
+      }
       approveBtn.textContent = approveLabel;
       approveBtn.disabled = false;
       rejectBtn.disabled = false;

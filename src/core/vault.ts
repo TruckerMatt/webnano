@@ -374,3 +374,26 @@ export async function importWalletFromSeed(
     },
   };
 }
+
+/** Re-encrypts the vault under a new password (and the current KDF strength). */
+export async function changeVaultPassword(
+  vault: EncryptedVault,
+  currentPassword: string,
+  newPassword: string,
+  options: DecryptVaultOptions & { iterations?: number } = {}
+): Promise<EncryptedVault> {
+  const secret = await decryptVault(vault, currentPassword, options);
+  const next = await encryptVault(
+    secret,
+    newPassword,
+    vault.address,
+    vault.publicKey,
+    options.iterations
+  );
+  // Prove that the new vault opens before the caller replaces the old one.
+  const check = await decryptVault(next, newPassword, options);
+  if (check.seed !== secret.seed || check.mnemonic !== secret.mnemonic) {
+    throw new WebNanoError("INVALID_VAULT", "Re-encrypted vault failed verification");
+  }
+  return next;
+}

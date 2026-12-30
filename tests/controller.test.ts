@@ -22,6 +22,9 @@ function createMemoryStorage() {
     async setLocal<K extends keyof LocalStoreData>(k: K, v: LocalStoreData[K]) {
       local.set(k, v);
     },
+    async removeLocal(keys) {
+      for (const k of keys) local.delete(k);
+    },
     async getSession<K extends keyof SessionStoreData>(k: K) {
       return session.get(k) as SessionStoreData[K];
     },
