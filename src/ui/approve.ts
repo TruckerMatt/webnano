@@ -214,7 +214,7 @@ function renderApproval(req: PendingApprovalView) {
     card.appendChild(
       el("div", {
         className: "warn-banner",
-        text: "An earlier payment of the same amount to this recipient may have gone through, or did after it was reported as failed. Refresh your wallet and check Recent Activity before you pay again.",
+        text: "You have already tried to pay this amount to this recipient, here, on another site or by hand. That payment was reported as failed or unconfirmed, but it may have gone through or can still do so. If you approve, you may pay twice. To be sure, open WebNano, refresh, and look at Recent Activity first.",
       })
     );
   }

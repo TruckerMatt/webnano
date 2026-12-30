@@ -49,13 +49,14 @@ export function assertNotTooMany(open: number): void {
 }
 
 /**
- * Identical payments at the same place in the chain are the same block. A node that is behind makes
- * a new payment look like one that is already paid; claiming that hash twice would count it twice.
+ * Identical payments at the same place in the chain are the same block. If a node is behind, a new
+ * payment can so be one that is already paid; claiming that hash twice would count it twice.
+ * Carries no hash, because the other payment may be none of the site's business.
  */
-export function staleFrontierError(): WebNanoError {
+export function tryAgainError(): WebNanoError {
   return new WebNanoError(
     "TRY_AGAIN",
-    "Nothing was sent now: the node does not know your latest payment yet. Try again in a moment."
+    "Nothing was sent now: the node does not know your latest payment yet, or you have to check an earlier one first. Try again in a moment."
   );
 }
 

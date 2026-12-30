@@ -37,6 +37,8 @@ export interface ActivityEntry {
   ts: number;
   type: "send" | "receive";
   origin?: string;
+  /** Tells the requests of a site apart. */
+  requestId?: string;
   counterparty?: string;
   amountRaw: string;
   hash: string;

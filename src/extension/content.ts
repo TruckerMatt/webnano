@@ -50,7 +50,10 @@ if (window.location.origin !== "null") {
     }
 
     const requestId = data.id;
-    const since = Date.now();
+    // Our own id: the page could use one twice. (randomUUID does not exist on http:// pages.)
+    const sendId = Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) =>
+      n.toString(16)
+    ).join("-");
     const reply = (error: { code?: string; message?: string; hash?: string }) =>
       window.postMessage(
         { channel: CHANNEL, direction: "from-extension", id: requestId, ok: false, error },
@@ -60,7 +63,7 @@ if (window.location.origin !== "null") {
     const checkOutcome = (otherwise?: () => void) => {
       try {
         chrome.runtime.sendMessage(
-          { type: "WEBNANO_SEND_OUTCOME", params: data.params, since },
+          { type: "WEBNANO_SEND_OUTCOME", requestId: sendId },
           (found?: { code: string; message: string; hash?: string } | null) => {
             if (!chrome.runtime.lastError && found) reply(found);
             else otherwise?.();
@@ -78,6 +81,7 @@ if (window.location.origin !== "null") {
         type: "WEBNANO_PROVIDER_REQUEST",
         method: data.method,
         params: data.params,
+        requestId: sendId,
       },
       (response?: {
         ok?: boolean;

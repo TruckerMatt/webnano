@@ -296,6 +296,7 @@ describe("cost of earlier payments", () => {
     node.fail = (b) => b.action === "process" || (b.action === "block_info" && b.hash !== frontier);
     const res = await send("5");
     expect(res.error.message).toMatch(/^Nothing was sent: an earlier payment could not be looked up/);
+    expect(res.error.message).toContain("Payments To Check");
     expect((await controller.getState()).activity).toHaveLength(1);
     // The user can still pay without that lookup.
     await controller.acknowledgeSends([(await controller.getState()).activity[0].id]);
@@ -327,7 +328,7 @@ describe("one block is one payment", () => {
   const OTHER = "https://other.example";
 
   /** The first payment gets lost on the way, or lands without an answer. */
-  async function losing(lands: boolean) {
+  async function losing(lands: boolean, bySite = true) {
     const node = { lose: true, lag: "" };
     const wallet = await extensionWallet((body) => {
       if (node.lag && body.action === "account_info") {
@@ -340,57 +341,141 @@ describe("one block is one payment", () => {
     });
     await wallet.controller.updateOriginPermission(SITE, LIMITS);
     await wallet.controller.updateOriginPermission(OTHER, LIMITS);
-    const first = await outcome(wallet.controller.handleProviderRequest(SITE, "send", PAY));
+    const first = await outcome(
+      bySite
+        ? wallet.controller.handleProviderRequest(SITE, "send", PAY)
+        : wallet.controller.manualSend(PAY)
+    );
     expect(first.error.code).toBe("BROADCAST_AMBIGUOUS");
     node.lose = false;
     return { ...wallet, node, lost: first.error.hash as string };
   }
 
-  it("between two sites", async () => {
-    for (const lands of [false, true]) {
-      const { controller, ledger, lost } = await losing(lands);
-      const b = await outcome(controller.handleProviderRequest(OTHER, "send", PAY));
-      expect(b.value.hash).not.toBe(lost);
-      expect(ledger.sends.map((s) => s.hash)).toEqual([lost, b.value.hash]);
-      const { activity } = await controller.getState();
-      expect(activity).toMatchObject([
-        { hash: b.value.hash, origin: OTHER },
-        { hash: lost, origin: SITE, late: true },
-      ]);
+  type Wallet = Awaited<ReturnType<typeof losing>>;
+  /** One request, one approval. */
+  async function approveOnce(w: Wallet, controller: typeof w.controller, origin: string) {
+    const n = w.popups.length + 1;
+    const site = outcome(controller.handleProviderRequest(origin, "send", PAY));
+    const id = await w.popup(n);
+    const { reason } = controller.getPendingRequest(id)!;
+    await controller.resolvePendingRequest(id, { approved: true });
+    return { reason, ...(await site) };
+  }
+
+  for (const first of ["another site", "the user by hand"]) {
+    for (const dismissed of [false, true]) {
+      for (const restart of [false, true]) {
+        const name = `${first}${dismissed ? ", dismissed" : ""}${restart ? ", worker restarted" : ""}`;
+        it(`makes one payment per approval, and none without a popup, after a lost one by ${name}`, async () => {
+          const w = await losing(false, first === "another site");
+          if (dismissed) {
+            const { activity } = await w.controller.getState();
+            await w.controller.acknowledgeSends(activity.map((e) => e.id));
+          }
+          const controller = restart ? w.makeController() : w.controller;
+          const b = await approveOnce(w, controller, OTHER);
+          expect(b.reason).toBe("UNSETTLED_PAYMENT");
+          expect(w.ledger.sends.map((s) => s.hash)).toEqual([b.value.hash]);
+          // The lost payment has become this one. It is on record once.
+          expect((await controller.getState()).activity).toMatchObject([
+            { hash: b.value.hash, origin: OTHER },
+          ]);
+          // Nothing is left in the way of the next order.
+          const next = await outcome(controller.handleProviderRequest(OTHER, "send", PAY));
+          expect(next.value.hash).toBe(w.ledger.sends[1].hash);
+          expect(w.ledger.sends).toHaveLength(2);
+        });
+      }
     }
+  }
+
+  it("shows the user that an earlier payment did land, before a second one is made", async () => {
+    const w = await losing(true);
+    const site = outcome(w.controller.handleProviderRequest(OTHER, "send", PAY));
+    const id = await w.popup();
+    const ui = await outcome(w.controller.resolvePendingRequest(id, { approved: true }));
+    expect(ui.error).toMatchObject({ code: "ALREADY_PAID", hash: w.lost });
+    expect(w.ledger.sends).toHaveLength(1);
+    await w.controller.resolvePendingRequest(id, { approved: false });
+    // The other site does not learn about it.
+    const { error } = await site;
+    expect(error.code).toBe("USER_REJECTED");
+    expect(error.hash).toBeUndefined();
   });
 
-  it("does not tell a site about the lost payment of another one", async () => {
-    const { controller, node } = await losing(false);
-    node.lose = true;
-    const { error } = await outcome(controller.handleProviderRequest(OTHER, "send", PAY));
-    expect(error).toMatchObject({ code: "TRY_AGAIN" });
+  it("does not tell a site about the payment of another one if its popup is closed meanwhile", async () => {
+    const w = await losing(true);
+    const site = outcome(w.controller.handleProviderRequest(OTHER, "send", PAY));
+    const id = await w.popup();
+    const ui = outcome(w.controller.resolvePendingRequest(id, { approved: true }));
+    w.controller.rejectPendingById(id);
+    expect((await ui).error).toMatchObject({ code: "ALREADY_PAID", hash: w.lost });
+    const { error } = await site;
+    expect(error).toMatchObject({ code: "USER_REJECTED", message: "Nothing was sent" });
     expect(error.hash).toBeUndefined();
-    const { permissions, activity } = await controller.getState();
-    expect(permissions.find((p) => p.origin === OTHER)!.recentAutoSpends).toEqual([]);
-    expect(activity).toHaveLength(1);
+  });
+
+  it("does not auto-approve a payment that fails only after the site asked for the same", async () => {
+    const wallet = await extensionWallet((b) => {
+      if (b.action !== "process" || !lose) return undefined;
+      lose = false;
+      return { error: "Bad signature" };
+    });
+    let lose = true;
+    const { controller, ledger, popups } = wallet;
+    await controller.updateOriginPermission(OTHER, LIMITS);
+    const manual = outcome(controller.manualSend(PAY));
+    // The site asks while the payment by hand is still being made.
+    const site = outcome(controller.handleProviderRequest(OTHER, "send", PAY));
+    expect((await manual).error.code).toBe("BROADCAST_FAILED");
+    const { error } = await site;
+    expect(error.code).toBe("TRY_AGAIN");
+    expect(error.hash).toBeUndefined();
+    expect(ledger.sends).toEqual([]);
+    expect(popups).toEqual([]);
+    expect((await controller.getState()).permissions[0].recentAutoSpends).toEqual([]);
+  });
+
+  it("publishes nothing if an identical open payment only shows up while it signs", async () => {
+    let onWork = () => {};
+    const { controller, ledger, storage, popup } = await extensionWallet((b) => {
+      if (b.action === "work_generate") onWork();
+      return b.action === "process" && ledgerDown ? "timeout" : undefined;
+    });
+    let ledgerDown = true;
+    await outcome(controller.manualSend(PAY));
+    const open = storage.local.get("activity");
+    storage.local.set("activity", []);
+    ledgerDown = false;
+    onWork = () => void storage.local.set("activity", open);
+    void outcome(controller.handleProviderRequest(OTHER, "send", PAY));
+    const id = await popup();
+    const { error } = await outcome(controller.resolvePendingRequest(id, { approved: true }));
+    expect(error.code).toBe("TRY_AGAIN");
+    expect(ledger.sends).toEqual([]);
+    // The popup is still there: it now names the earlier payment, and then pays once.
+    const asked = await outcome(controller.resolvePendingRequest(id, { approved: true }));
+    expect(asked.error.code).toBe("UNSETTLED_PAYMENT");
+    await controller.resolvePendingRequest(id, { approved: true });
+    expect(ledger.sends).toHaveLength(1);
   });
 
   it("between a site and a payment by hand", async () => {
     const { controller, ledger, lost } = await losing(false);
     const asked = await outcome(controller.manualSend(PAY));
     expect(asked.error).toMatchObject({ code: "UNSETTLED_PAYMENT", hash: lost });
-    const again = await outcome(controller.manualSend(PAY, [lost]));
-    expect(again.error).toMatchObject({ code: "ALREADY_PAID", hash: lost });
-    expect(ledger.sends).toHaveLength(1);
-    const second = await controller.manualSend(PAY, [lost]);
-    expect(second.hash).toBe(ledger.sends[1].hash);
+    expect((await controller.manualSend(PAY, [lost])).hash).toBe(lost);
+    expect((await controller.manualSend(PAY)).hash).not.toBe(lost);
+    expect(ledger.sends).toHaveLength(2);
   });
 
   it("between two requests of one site", async () => {
-    const { controller, ledger, lost, popup } = await losing(false);
-    const site = outcome(controller.handleProviderRequest(SITE, "send", PAY));
-    const id = await popup();
-    const ui = await outcome(controller.resolvePendingRequest(id, { approved: true }));
-    expect(ui.error).toMatchObject({ code: "ALREADY_PAID", hash: lost });
-    await controller.resolvePendingRequest(id, { approved: true });
-    expect((await site).value.hash).toBe(ledger.sends[1].hash);
-    expect(ledger.sends).toHaveLength(2);
+    const w = await losing(false);
+    const b = await approveOnce(w, w.controller, SITE);
+    expect(b.reason).toBe("UNSETTLED_PAYMENT");
+    expect(w.ledger.sends.map((s) => s.hash)).toEqual([b.value.hash]);
+    const c = await outcome(w.controller.handleProviderRequest(SITE, "send", PAY));
+    expect(c.value.hash).toBe(w.ledger.sends[1].hash);
   });
 
   it("when the node does not know the latest payment yet", async () => {
@@ -498,30 +583,34 @@ describe("what a site learns when its request ends", () => {
     });
   });
 
-  it("can look up the block after a restart, but only its own and only of that request", async () => {
+  it("can look up the block after a restart, but only that of the very same request", async () => {
     let lose = true;
     const { controller, makeController, popup } = await extensionWallet((b) =>
       b.action === "process" && lose ? "timeout" : undefined
     );
-    const since = Date.now();
-    void outcome(controller.handleProviderRequest(SITE, "send", PAY));
+    // Two identical orders; only the first gets as far as a signature.
+    void outcome(controller.handleProviderRequest(SITE, "send", PAY, "order-1"));
     const lost = await outcome(controller.resolvePendingRequest(await popup(), { approved: true }));
+    void outcome(controller.handleProviderRequest(SITE, "send", PAY, "order-2"));
+    const second = await popup(2);
     const restarted = makeController();
-    expect(await restarted.findSendOutcome(SITE, PAY, since)).toMatchObject({
+    expect(await restarted.findSendOutcome(SITE, "order-1")).toMatchObject({
       code: "BROADCAST_AMBIGUOUS",
       hash: lost.error.hash,
     });
-    expect(await restarted.findSendOutcome("https://x.example", PAY, since)).toBeNull();
-    expect(await restarted.findSendOutcome(SITE, { ...PAY, amountRaw: "1" }, since)).toBeNull();
-    expect(await restarted.findSendOutcome(SITE, PAY, Date.now() + 1)).toBeNull();
-    expect(await restarted.findSendOutcome(SITE, null, since)).toBeNull();
+    expect(await restarted.findSendOutcome(SITE, "order-2")).toBeNull();
+    expect(await restarted.findSendOutcome("https://x.example", "order-1")).toBeNull();
+    expect(await restarted.findSendOutcome(SITE, undefined)).toBeNull();
+    // The second order gets the block, so it is not the first one's any more.
     lose = false;
-    void outcome(controller.handleProviderRequest(SITE, "send", { ...PAY, amountRaw: "7" }));
-    await controller.resolvePendingRequest(await popup(2), { approved: true });
-    expect(await restarted.findSendOutcome(SITE, { ...PAY, amountRaw: "7" }, since)).toMatchObject({
+    await controller.resolvePendingRequest(second, { approved: true });
+    expect(await restarted.findSendOutcome(SITE, "order-1")).toBeNull();
+    expect(await restarted.findSendOutcome(SITE, "order-2")).toMatchObject({
       code: "ALREADY_PAID",
+      hash: lost.error.hash,
     });
   });
+
 });
 
 describe("auto-approve", () => {

@@ -9,6 +9,7 @@ it("names the block of a payment that got no answer, after a worker restart or i
   vi.useFakeTimers();
   let onMessage: (e: unknown) => void = () => undefined;
   const answers: any[] = [];
+  const sent: string[] = [];
   const page: Record<string, any> = {
     location: { origin: "https://shop.example" },
     addEventListener: (_type: string, listener: typeof onMessage) => void (onMessage = listener),
@@ -18,11 +19,11 @@ it("names the block of a payment that got no answer, after a worker restart or i
     lastError: undefined as { message: string } | undefined,
     sendMessage: (message: any, reply: (r?: unknown) => void) => {
       if (message.type === "WEBNANO_SEND_OUTCOME") {
-        expect(message.since).toBeLessThanOrEqual(Date.now());
+        expect(message).toEqual({ type: message.type, requestId: sent.at(-1) });
         // In Chrome, lastError is only set during the callback that it belongs to.
         runtime.lastError = undefined;
         reply(found);
-      } else if (dead) {
+      } else if (sent.push(message.requestId) && dead) {
         runtime.lastError = { message: "The message channel closed." };
         reply();
         runtime.lastError = undefined;
@@ -66,4 +67,7 @@ it("names the block of a payment that got no answer, after a worker restart or i
     id: "c",
     error: { code: "EXTENSION_ERROR", message: expect.stringContaining("may still be made") },
   });
+  // Even if the page uses an id twice, these are two requests.
+  request("c");
+  expect(new Set(sent).size).toBe(4);
 });

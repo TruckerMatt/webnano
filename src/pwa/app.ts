@@ -1253,7 +1253,7 @@ function buildPayRequestCard(): HTMLElement {
         checkBtn.disabled = true;
         const status = await guard.check(send);
         if (status === "sent") {
-          unsettledSends.remove(send.hash);
+          guard.acknowledge(send.hash);
           completePayRequest(req, { hash: send.hash, amountRaw: send.amountRaw });
         } else if (status === "dropped") {
           state.payUnknown = null;
@@ -1294,6 +1294,7 @@ function buildPayRequestCard(): HTMLElement {
       from: state.unlockedAccount.address,
       to: req.to,
       amountRaw: BigInt(req.amountRaw),
+      request: requestKey(req),
     })) {
       card.appendChild(el("div", { className: "feedback err", text: describeEarlierSend(send) }));
     }
@@ -1491,7 +1492,7 @@ function buildWalletTab(): HTMLElement {
           type: "button",
           text: "Got It",
           onClick: () => {
-            guard.acknowledge(send);
+            guard.acknowledge(send.hash);
             render();
           },
         })
@@ -1504,7 +1505,7 @@ function buildWalletTab(): HTMLElement {
           type: "button",
           text: `Got It For All ${unknown.length}`,
           onClick: () => {
-            for (const send of unknown) guard.acknowledge(send);
+            for (const send of unknown) guard.acknowledge(send.hash);
             render();
           },
         })

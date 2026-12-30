@@ -358,6 +358,35 @@ describe("uncertain broadcasts", () => {
     expect(await status()).toBe("dropped");
   });
 
+  it("calls a send dead only once a confirmed block has its place, and looks again until then", async () => {
+    let drop = true;
+    let confirmed = "false";
+    const { ledger, svc } = setup((body) => {
+      if (body.action === "process" && drop) return "timeout";
+      if (body.action === "block_info" && ledger.blocks.has(body.hash)) {
+        return { ...ledger.answer(body), confirmed };
+      }
+      return undefined;
+    });
+    let lost = { hash: "", previous: "", to: SHOP, amountRaw: "1" };
+    await outcome(
+      svc.send(ME, { to: SHOP, amountRaw: 1n }, { onSigned: (s) => void (lost = { ...lost, ...s }) })
+    );
+    drop = false;
+    // Nothing is in its place yet.
+    expect((await svc.findSends(ME.address, [lost])).dropped).toEqual([]);
+    const taker = await svc.send(ME, { to: SHOP, amountRaw: 2n });
+    await svc.send(ME, { to: SHOP, amountRaw: 3n });
+    const before = await svc.findSends(ME.address, [lost]);
+    expect(before).toMatchObject({ landed: [], dropped: [] });
+    const search = before.progress.get(lost.hash)!;
+    expect(search.next).toBe(taker.hash);
+    confirmed = "true";
+    const after = await svc.findSends(ME.address, [{ ...lost, search }]);
+    expect(after).toMatchObject({ landed: [], dropped: [lost.hash] });
+    expect(after.progress.get(lost.hash)!.next).toBeUndefined();
+  });
+
   it("broadcasts nothing when the hash cannot be stored first", async () => {
     const { ledger, svc } = setup();
     const failing = svc.send(

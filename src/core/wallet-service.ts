@@ -1,7 +1,7 @@
 import { block as nanoBlock } from "nanocurrency-web";
 import { computeStateBlockHash } from "./blake2b";
 import { DEFINITIVE_REJECTION_RE } from "./broadcast";
-import { staleFrontierError, type EarlierSend, type SearchResult } from "./earlier-sends";
+import { type EarlierSend, type SearchResult } from "./earlier-sends";
 import {
   DEFAULT_REPRESENTATIVE,
   WebNanoError,
@@ -122,18 +122,10 @@ function canonicalHash(canonical: NanoStateBlock): string {
 export interface SendOptions {
   /**
    * Awaited after signing and before the first broadcast, so the caller can store the hash of a
-   * payment whose outcome may stay unknown. If it throws, nothing is broadcast. A hash belongs to
-   * one payment only: return "earlier" if it is that of another one which is still open.
+   * payment whose outcome may stay unknown. If it throws, nothing is broadcast. It must throw if the
+   * block is another payment that the user was not told about.
    */
-  onSigned?: (signed: {
-    hash: string;
-    previous: string;
-  }) => Promise<void | "earlier"> | void | "earlier";
-  /**
-   * Awaited after an "earlier" payment was offered to the node again, with whether it is now known
-   * to be made. The new payment goes on after it, unless this throws or it was not made.
-   */
-  onEarlier?: (hash: string, landed: boolean) => Promise<void> | void;
+  onSigned?: (signed: { hash: string; previous: string }) => Promise<void> | void;
   /** Sends that may still go through. They are looked for in the account's own chain first. */
   earlier?: () => Promise<EarlierSend[]> | EarlierSend[];
   /** Awaited before signing, with what became of the `earlier` sends. May throw. */
@@ -428,82 +420,65 @@ export class WalletService {
     const normalizedTo = normalizeNanoAddress(params.to);
 
     return this.enqueueFn(async () => {
-      for (let attempt = 1; ; attempt++) {
-        const info = await this.rpc.accountInfo(account.address);
-        if (info.error) {
-          throw new WebNanoError("RPC_ERROR", info.error);
-        }
-        if (info.unopened) {
-          throw new WebNanoError(
-            "ACCOUNT_UNOPENED",
-            "Account has no confirmed funds yet. Receive pending XNO first."
-          );
-        }
-
-        // NEVER trust account_info.balance or representative — verify signed frontier block locally!
-        const verified = await verifyFrontierBlock(
-          this.rpc,
-          account.address,
-          info.frontier
-        );
-        const earlier = (await options.earlier?.()) ?? [];
-        const search = await this.searchChain(account.address, verified, earlier);
-        await options.beforeSigning?.(search);
-        if (search.error !== undefined) {
-          const reason = search.error instanceof Error ? search.error.message : "network error";
-          throw new WebNanoError(
-            "RPC_ERROR",
-            `Nothing was sent: an earlier payment could not be looked up (${reason}). Try again in a minute.`
-          );
-        }
-        if (verified.balance < params.amountRaw) {
-          throw new WebNanoError(
-            "INSUFFICIENT_BALANCE",
-            `Insufficient balance: have ${rawToXno(verified.balance)} XNO, need ${rawToXno(params.amountRaw)} XNO`
-          );
-        }
-
-        const work = await this.rpc.workGenerate(verified.frontier, "send");
-        const signed = nanoBlock.send(
-          {
-            walletBalanceRaw: verified.balance.toString(),
-            fromAddress: account.address,
-            toAddress: normalizedTo,
-            representativeAddress: verified.representative,
-            frontier: verified.frontier,
-            amountRaw: params.amountRaw.toString(),
-            work,
-          },
-          account.privateKey
-        );
-
-        const canonical = sanitizeCanonicalBlock(signed);
-        const hash = canonicalHash(canonical);
-        const claim = await options.onSigned?.({ hash, previous: verified.frontier });
-        if (claim !== "earlier") {
-          await broadcastWithVerification(this.rpc, canonical, hash, "send", account.address);
-          return {
-            hash,
-            block: canonical,
-            amountRaw: params.amountRaw.toString(),
-            to: normalizedTo,
-            from: account.address,
-          };
-        }
-        // This block is an earlier payment. Settle that one first; the new one comes after it.
-        const landed = await broadcastWithVerification(
-          this.rpc,
-          canonical,
-          hash,
-          "send",
-          account.address
-        ).then(
-          () => true,
-          () => false
-        );
-        await options.onEarlier?.(hash, landed);
-        if (!landed || attempt > 1) throw staleFrontierError();
+      const info = await this.rpc.accountInfo(account.address);
+      if (info.error) {
+        throw new WebNanoError("RPC_ERROR", info.error);
       }
+      if (info.unopened) {
+        throw new WebNanoError(
+          "ACCOUNT_UNOPENED",
+          "Account has no confirmed funds yet. Receive pending XNO first."
+        );
+      }
+
+      // NEVER trust account_info.balance or representative — verify signed frontier block locally!
+      const verified = await verifyFrontierBlock(
+        this.rpc,
+        account.address,
+        info.frontier
+      );
+      const earlier = (await options.earlier?.()) ?? [];
+      const search = await this.searchChain(account.address, verified, earlier);
+      await options.beforeSigning?.(search);
+      if (search.error !== undefined) {
+        const reason = search.error instanceof Error ? search.error.message : "network error";
+        throw new WebNanoError(
+          "RPC_ERROR",
+          `Nothing was sent: an earlier payment could not be looked up (${reason}). Try again in a minute, or dismiss it under "Payments To Check".`
+        );
+      }
+      if (verified.balance < params.amountRaw) {
+        throw new WebNanoError(
+          "INSUFFICIENT_BALANCE",
+          `Insufficient balance: have ${rawToXno(verified.balance)} XNO, need ${rawToXno(params.amountRaw)} XNO`
+        );
+      }
+
+      const work = await this.rpc.workGenerate(verified.frontier, "send");
+      const signed = nanoBlock.send(
+        {
+          walletBalanceRaw: verified.balance.toString(),
+          fromAddress: account.address,
+          toAddress: normalizedTo,
+          representativeAddress: verified.representative,
+          frontier: verified.frontier,
+          amountRaw: params.amountRaw.toString(),
+          work,
+        },
+        account.privateKey
+      );
+
+      const canonical = sanitizeCanonicalBlock(signed);
+      const hash = canonicalHash(canonical);
+      await options.onSigned?.({ hash, previous: verified.frontier });
+      await broadcastWithVerification(this.rpc, canonical, hash, "send", account.address);
+      return {
+        hash,
+        block: canonical,
+        amountRaw: params.amountRaw.toString(),
+        to: normalizedTo,
+        from: account.address,
+      };
     });
   }
 }

@@ -3,7 +3,7 @@ import {
   assertNotRepeated,
   assertNotTooMany,
   describeEarlierSend,
-  staleFrontierError,
+  tryAgainError,
   unsettledError,
   type EarlierSend,
   type SearchResult,
@@ -143,16 +143,28 @@ export class PaymentGuard {
     return this.records.list(from).filter((s) => !s.acknowledged && !this.running.has(s.hash));
   }
 
+  /**
+   * Earlier sends that this payment would repeat. For a payment request that includes dismissed ones
+   * that can still go through, and one that is known to have paid this very request.
+   */
   openLike(payment: Payment): UnsettledSend[] {
     const to = normalizeNanoAddress(payment.to);
-    return this.open(payment.from).filter(
-      (s) => s.to === to && s.amountRaw === payment.amountRaw.toString()
+    return this.records.list(payment.from).filter(
+      (s) =>
+        s.to === to &&
+        s.amountRaw === payment.amountRaw.toString() &&
+        !this.running.has(s.hash) &&
+        (!s.acknowledged ||
+          (payment.request !== undefined &&
+            (s.state !== "late" || s.request === payment.request)))
     );
   }
 
-  acknowledge(send: Pick<UnsettledSend, "hash" | "state">): void {
-    if (send.state === "late") this.records.remove(send.hash);
-    else this.records.update(send.hash, { acknowledged: true });
+  /** The user knows about it. What paid a request stays on record, in case that is opened again. */
+  acknowledge(hash: string): void {
+    const send = this.records.list().find((s) => s.hash === hash);
+    if (send?.state === "late" && send.request === undefined) this.records.remove(hash);
+    else this.records.update(hash, { acknowledged: true });
   }
 
   /** Looks one send up. The record stays, whatever the answer is, until the user knows about it. */
@@ -203,7 +215,7 @@ export class PaymentGuard {
     const late = open.filter((s) => s.state === "late");
     const paid = late.find(isSame) ?? late[0];
     if (paid) {
-      this.records.remove(paid.hash);
+      this.acknowledge(paid.hash);
       // Another request for the same price must not get this payment's hash.
       if (isSame(paid)) return { kind: "paid", hash: paid.hash };
       return {
@@ -270,10 +282,12 @@ export class PaymentGuard {
           },
           onSigned: (signed) => {
             const same = this.records.list().find((s) => s.hash === signed.hash);
-            if (this.records.isPaid(signed.hash)) throw staleFrontierError();
-            // Only the request that signed a block may claim it.
-            if (same && same.request !== payment.request) return "earlier";
-            for (const s of this.records.list()) if (warned.has(s.hash)) this.acknowledge(s);
+            if (this.records.isPaid(signed.hash)) throw tryAgainError();
+            // An open send with the same block becomes this payment, if the user knows about it.
+            if (same && payment.request !== undefined && !warned.has(signed.hash)) {
+              throw tryAgainError();
+            }
+            for (const h of warned) this.acknowledge(h);
             this.records.add({
               ...signed,
               from: account.address,
@@ -284,12 +298,6 @@ export class PaymentGuard {
             });
             hash = signed.hash;
             this.running.add(hash);
-            return undefined;
-          },
-          onEarlier: (earlierHash, landed) => {
-            if (!landed) throw unsettledError({ hash: earlierHash, state: "rejected" });
-            this.records.update(earlierHash, { state: "late", acknowledged: false });
-            throw alreadyPaidError(earlierHash);
           },
         }
       );

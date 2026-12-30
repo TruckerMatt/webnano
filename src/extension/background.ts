@@ -244,7 +244,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const origin = validateProviderSender(sender, chrome.runtime.id);
     if (!origin) return false;
     void controller
-      .findSendOutcome(origin, message.params, Number(message.since))
+      .findSendOutcome(origin, message.requestId)
       .then((found) => sendResponse(found?.toJSON() ?? null))
       .catch(() => sendResponse(null));
     return true;
@@ -265,7 +265,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     void controller
-      .handleProviderRequest(origin, String(message.method), message.params)
+      .handleProviderRequest(
+        origin,
+        String(message.method),
+        message.params,
+        typeof message.requestId === "string" ? message.requestId.slice(0, 64) : undefined
+      )
       .then((result) => sendResponse({ ok: true, result }))
       .catch((err) => sendResponse({ ok: false, error: serializeError(err) }));
     return true;
