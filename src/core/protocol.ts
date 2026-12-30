@@ -41,10 +41,16 @@ export interface ActivityEntry {
   hash: string;
   autoApproved?: boolean;
   memo?: string;
-  /** Set while it is unknown whether the network has this signed send. */
+  /** Set for a signed send that is not known to have gone through, also if nodes rejected it. */
   unsettled?: boolean;
   /** Frontier the unsettled send was built on. */
   previous?: string;
+  /** With `unsettled`: nodes said that it is dead. They can be wrong, or lie. */
+  rejected?: boolean;
+  /** It went through, but only after the wallet had reported something else. */
+  late?: boolean;
+  /** The user knew about this send and chose to pay the same again. */
+  acknowledged?: boolean;
 }
 
 export interface WalletSettings {
@@ -98,7 +104,7 @@ export interface PublicWalletState {
 export interface ProviderErrorPayload {
   code: string;
   message: string;
-  /** For BROADCAST_AMBIGUOUS: hash of the signed block that may have been published. */
+  /** For BROADCAST_AMBIGUOUS and BROADCAST_FAILED: hash of the signed block; look it up. */
   hash?: string;
 }
 

@@ -1,6 +1,7 @@
 import { block as nanoBlock } from "nanocurrency-web";
 import { computeStateBlockHash } from "./blake2b";
 import { DEFINITIVE_REJECTION_RE } from "./broadcast";
+import type { EarlierSend } from "./earlier-sends";
 import {
   DEFAULT_REPRESENTATIVE,
   WebNanoError,
@@ -45,8 +46,9 @@ async function verifyBroadcastLanded(
 }
 
 /**
- * Broadcasts a signed block. Throws BROADCAST_FAILED only if the block cannot have been published,
- * and BROADCAST_AMBIGUOUS (with the block hash) whenever that is not certain.
+ * Broadcasts a signed block. Throws BROADCAST_FAILED if every node that was asked says that the block
+ * is unacceptable, else BROADCAST_AMBIGUOUS, both with the block hash. Nodes can publish a block and
+ * deny it, so BROADCAST_FAILED is no proof either.
  */
 async function broadcastWithVerification(
   rpc: NanoWalletRpcClient,
@@ -69,7 +71,15 @@ async function broadcastWithVerification(
     problem = err instanceof Error ? err.message : "network error";
   }
   if (await verifyBroadcastLanded(rpc, expectedHash, accountAddress)) return;
-  if (rejected) throw new WebNanoError("BROADCAST_FAILED", problem);
+  if (rejected) {
+    throw new WebNanoError(
+      "BROADCAST_FAILED",
+      subtype === "send"
+        ? `The payment was rejected (${problem}). It can still go through if a node kept it: check block ${expectedHash} before you pay again.`
+        : problem,
+      expectedHash
+    );
+  }
   throw new WebNanoError(
     "BROADCAST_AMBIGUOUS",
     subtype === "send"
@@ -93,6 +103,10 @@ export interface SendOptions {
    * payment whose outcome may stay unknown. If it throws, nothing is broadcast.
    */
   onSigned?: (signed: { hash: string; previous: string }) => Promise<void> | void;
+  /** Sends that may still go through. They are looked for in the account's own chain first. */
+  earlier?: () => Promise<EarlierSend[]> | EarlierSend[];
+  /** Awaited before signing, with the hashes of `earlier` sends that were found. May throw. */
+  beforeSigning?: (landed: string[]) => Promise<void> | void;
 }
 
 export class WalletService {
@@ -250,8 +264,9 @@ export class WalletService {
   }
 
   /**
-   * Finds out what became of a signed send. "dropped" means another block of ours was confirmed on
-   * the same `previous`, so it can never be published. A frontier that merely moved proves nothing.
+   * Finds out what became of a signed send. "dropped" means the node says that another block of ours
+   * was confirmed on the same `previous`. If that is true the send is dead, but a node can lie: keep
+   * the record. A frontier that merely moved proves nothing.
    */
   async sendStatus(
     address: string,
@@ -277,6 +292,33 @@ export class WalletService {
       // Cannot be determined now
     }
     return "unknown";
+  }
+
+  /**
+   * Hashes of the sends that are part of the chain which ends in the verified frontier. Whatever the
+   * node says about them, a block built on that chain comes after them.
+   */
+  private async findLanded(
+    address: string,
+    frontier: { hash: string; previous: string },
+    sends: EarlierSend[]
+  ): Promise<string[]> {
+    const landed: string[] = [];
+    let open = sends;
+    let cursor = frontier;
+    for (let i = 0; i < MAX_CHAIN_WALK; i++) {
+      if (open.some((s) => s.hash === cursor.hash)) landed.push(cursor.hash);
+      // A send can only come after the block it was built on.
+      open = open.filter((s) => s.hash !== cursor.hash && s.previous !== cursor.hash);
+      if (open.length === 0 || cursor.previous === ZERO_HASH) break;
+      try {
+        const info = await this.rpc.blockInfo(cursor.previous);
+        cursor = verifyStateBlock(info?.contents, cursor.previous, address);
+      } catch {
+        break; // for example a legacy block
+      }
+    }
+    return landed;
   }
 
   async send(
@@ -311,6 +353,13 @@ export class WalletService {
         account.address,
         info.frontier
       );
+      const earlier = (await options.earlier?.()) ?? [];
+      const landed = await this.findLanded(
+        account.address,
+        { hash: verified.frontier, previous: verified.block.previous },
+        earlier
+      );
+      await options.beforeSigning?.(landed);
       if (verified.balance < params.amountRaw) {
         throw new WebNanoError(
           "INSUFFICIENT_BALANCE",

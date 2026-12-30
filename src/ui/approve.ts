@@ -214,7 +214,7 @@ function renderApproval(req: PendingApprovalView) {
     card.appendChild(
       el("div", {
         className: "warn-banner",
-        text: "An earlier payment of the same amount to this recipient may have gone through. Refresh your wallet and check Recent Activity before you pay again.",
+        text: "An earlier payment of the same amount to this recipient may have gone through, or did after it was reported as failed. Refresh your wallet and check Recent Activity before you pay again.",
       })
     );
   }

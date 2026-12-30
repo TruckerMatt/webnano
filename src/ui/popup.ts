@@ -11,13 +11,14 @@ function sendUi<T>(action: string, payload?: Record<string, unknown>): Promise<T
   return new Promise((resolve, reject) => {
     chrome.runtime.sendMessage(
       { type: "WEBNANO_UI_REQUEST", action, payload },
-      (res?: { ok?: boolean; result?: T; error?: { message?: string } }) => {
+      (res?: { ok?: boolean; result?: T; error?: { message?: string; code?: string; hash?: string } }) => {
         if (chrome.runtime.lastError) {
           reject(new Error(chrome.runtime.lastError.message));
           return;
         }
         if (!res?.ok) {
-          reject(new Error(res?.error?.message ?? "Request failed"));
+          const { message = "Request failed", code, hash } = res?.error ?? {};
+          reject(Object.assign(new Error(message), { code, hash }));
           return;
         }
         resolve(res.result as T);
@@ -459,7 +460,7 @@ function renderHomeTab(state: PublicWalletState) {
       const div = el("div", { className: "list-item" });
       const top = el("div", { className: "space-between" });
       const left = el("span", {
-        text: `${item.type === "receive" ? "Received" : "Sent"} ${formatXnoDisplay(item.amountRaw)} XNO`,
+        text: `${item.type === "receive" ? "Received" : item.rejected ? "Rejected" : "Sent"} ${formatXnoDisplay(item.amountRaw)} XNO`,
       });
       left.style.fontWeight = "600";
       top.appendChild(left);
@@ -467,8 +468,18 @@ function renderHomeTab(state: PublicWalletState) {
         top.appendChild(
           el("span", {
             className: "badge",
-            text: "UNCONFIRMED",
-            title: `This payment may have been made. Refresh to check again.\n${item.hash}`,
+            text: item.rejected ? "MAY STILL GO THROUGH" : "UNCONFIRMED",
+            title: item.rejected
+              ? `The network said no, but a node that kept this payment can still publish it.\n${item.hash}`
+              : `This payment may have been made. Refresh to check again.\n${item.hash}`,
+          })
+        );
+      } else if (item.late) {
+        top.appendChild(
+          el("span", {
+            className: "badge",
+            text: "WENT THROUGH LATE",
+            title: `This payment was made, although the wallet first said otherwise.\n${item.hash}`,
           })
         );
       } else if (item.autoApproved) {
@@ -514,13 +525,23 @@ function renderSendTab() {
   const btn = el("button", { text: "Send XNO", className: "success full" });
   btn.type = "submit";
   btn.style.marginTop = "12px";
+  const warning = el("p", { className: "muted" });
+  form.appendChild(warning);
   form.appendChild(btn);
+
+  // Sends the user was warned about, for the payment that the warning was about.
+  let warned: string[] = [];
+  toInput.oninput = amtInput.oninput = () => {
+    warned = [];
+    btn.textContent = "Send XNO";
+  };
 
   form.onsubmit = async (e) => {
     e.preventDefault();
     btn.disabled = true;
     try {
       const res = await sendUi<{ hash: string }>("manualSend", {
+        warned,
         to: toInput.value.trim(),
         amountXno: amtInput.value.trim(),
         memo: memoInput.value.trim() || undefined,
@@ -528,10 +549,18 @@ function renderSendTab() {
       setFeedback(`Sent! Hash: ${res.hash.slice(0, 16)}…`);
       activeTab = "home";
     } catch (err) {
+      const { code, hash, message } = err as { code?: string; hash?: string; message?: string };
+      if (code === "UNSETTLED_PAYMENT" && hash) {
+        // Keep the form, so that paying anyway is one deliberate click.
+        warned.push(hash);
+        warning.textContent = message ?? "";
+        btn.textContent = "Pay Again Anyway";
+        btn.disabled = false;
+        return;
+      }
       setFeedback(err instanceof Error ? err.message : "Send failed", true);
-    } finally {
-      await loadAndRender();
     }
+    await loadAndRender();
   };
 
   card.appendChild(form);

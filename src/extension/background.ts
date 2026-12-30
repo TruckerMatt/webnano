@@ -310,7 +310,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         case "receivePending":
           return controller.receivePending();
         case "manualSend":
-          return controller.manualSend(payload as unknown as SendParams);
+          return controller.manualSend(
+            payload as unknown as SendParams,
+            Array.isArray(payload.warned) ? payload.warned.map(String) : []
+          );
         case "updateOriginPermission":
           return controller.updateOriginPermission(String(payload.origin ?? ""), {
             autoApproveMaxRaw: String(payload.autoApproveMaxRaw ?? "0"),
