@@ -8,20 +8,30 @@ Pairs directly with **[Nano402](https://github.com/TruckerMatt/nano402)** (HTTP 
 
 **Live Demo:** https://nano402-edge.betatestermatt.workers.dev · **Prebuilt Downloads:** [WebNano v0.1.1 (Android APK, Chrome & Firefox ZIPs)](https://github.com/TruckerMatt/webnano/releases/tag/v0.1.1)
 
-> **Android Upgrade Notice:** Earlier `v0.1.1` Android APKs were debug-signed. Future releases use a permanent release keystore (`ANDROID_KEYSTORE_*` CI secrets)—back up your recovery phrase before uninstalling the debug APK to switch to a release-signed build.
+> **Android users of v0.1.1: back up your recovery phrase before you switch.** The v0.1.1 APK was signed with a debug key, so Android cannot update it to a release-signed version. You have to uninstall it first, and that deletes the wallet on the phone. In the app, open **Settings → Reveal Secret Backup**, write the phrase down, uninstall, install the new APK, and import the phrase.
 
 ---
 
 ## Security Model
 
 - **Password-encrypted vault**: BIP39 mnemonic / seed encrypted at rest in `chrome.storage.local` using **PBKDF2-SHA256 (600,000 iterations) + AES-256-GCM**.
-- **Verified-state signing**: Before signing any `send`, `open`, or `receive` block, WebNano fetches the frontier (and for receives, the sender's send + previous blocks) via `block_info`, recomputes the canonical 176-byte BLAKE2b state-block hashes, and verifies Ed25519-BLAKE2b-512 signatures locally—preventing a dishonest RPC from stealing balances via falsified `account_info` or `receivable` amounts.
-- **Ephemeral session unlock**: Unlocked secret lives only in `chrome.storage.session` and clears automatically on browser close or configurable `chrome.alarms` auto-lock (default 15 minutes).
+- **Verified-state signing**: The balance and representative that go into a signed block come only from the account's own frontier block, whose hash and signature WebNano checks itself. For a receive, the sender's block and the block before it are checked the same way, and the amount is computed from them. If anything is missing or does not match, nothing is signed (`RPC_INTEGRITY_ERROR`). This holds for the extension, the web wallet, the Android app and custom RPC nodes.
+- **Unknown payments are not repeated blindly**: If a node times out or answers unclearly, the payment may still have been made. WebNano then reports `BROADCAST_AMBIGUOUS` with the block hash, keeps the site's budget reserved, marks the payment as unconfirmed, and looks it up on every refresh. An identical payment from the same site needs your approval until this is settled.
+- **Ephemeral session unlock**: The unlocked key lives only in `chrome.storage.session` and is cleared when the browser closes or the wallet auto-locks. The auto-lock time (default 15 minutes) counts from the unlock or the last payment you approved. Payments that a site makes within its budget do not extend it, and it also applies after the computer or phone was asleep.
+- **Password change and reset**: Both are in Settings. A forgotten password cannot be recovered: delete the wallet (type `DELETE` to confirm) and import the recovery phrase again.
 - **Authoritative origin enforcement**: Content script never forwards page-supplied origins; the background worker derives origins exclusively from `sender.origin` / `sender.tab.url`.
-- **Per-origin auto-approve budgets**: Separate **per-transaction XNO cap** and **rolling 24-hour daily budget** per site (`0` = always prompt).
+- **Per-origin auto-approve budgets**: Separate **per-transaction XNO cap** and **rolling 24-hour daily budget** per site (`0` = always prompt). Not available to plain `http://` sites, because anyone on the network could pose as them; only `localhost` and other loopback addresses are exempt.
 - **Client-side signing**: Uses `nanocurrency-web` (`>=2.0.0`, patched for CVE-2026-71851) to sign `send` / `open` / `receive` state blocks locally. Private keys never leave the extension.
 - **Serialized per-account queue**: Prevents frontier forks if a site fires concurrent `window.nano.send()` calls.
 - **Pocket-change warning**: Displays a warning banner if confirmed balance exceeds 10 XNO.
+
+### Known limits
+
+- **Your RPC node can still mislead you**, though not spend your money: it can hide payments, refuse to publish, show a wrong balance or history, or claim that an account does not exist. It also sees your address and IP address.
+- **Accounts whose latest block is a legacy (pre-2018) block** cannot be verified and are refused, and so are incoming payments whose sender's previous block is of that kind.
+- **The representative setting** applies to new accounts only. An opened account keeps its representative, because the one stated by a node is not trusted.
+- **Web wallet storage**: the encrypted wallet is in the browser's `localStorage`. WebNano asks the browser to keep it permanently, but the browser may refuse and delete it later. The recovery phrase is the only backup.
+- **Android WebView**: on old WebView versions that do not support document-start scripts, the content security policy blocks Capacitor's own bridge script. Update Android System WebView if the app does not react to `nano:` links.
 
 ---
 
@@ -67,6 +77,15 @@ if (window.nano?.isWebNano) {
 }
 ```
 
+`send()` can fail with these codes, among others:
+
+| `code` | Meaning |
+| --- | --- |
+| `USER_REJECTED` | The user declined. Nothing was sent. |
+| `BROADCAST_FAILED` | Every node rejected the block. Nothing was sent. |
+| `BROADCAST_AMBIGUOUS` | **The payment may have been made.** Do not ask for it again; look up `hash` first. |
+| `RPC_INTEGRITY_ERROR` | The node's data could not be verified. Nothing was signed. |
+
 ### Integration With Nano402
 
 Nano402's browser widget automatically detects `window.nano` and renders a prominent **Pay with WebNano (1-Click)** button above the QR code. You can also opt into zero-click payments when the user has auto-approve enabled:
@@ -80,12 +99,48 @@ const res = await fetchPaid("/api/paid");
 
 ---
 
+## Hosting the Web Wallet
+
+`worker.ts` serves the web wallet and forwards `/rpc` to the nodes in `NANO_RPC_URL`. It passes on only the wallet's own actions and fields, requires a same-origin `Origin` header, and limits requests per IP address. A program that is not a browser can forge that header, and the counter exists separately in each Cloudflare instance, so treat both as a brake and not as protection. If your node costs money, add a [rate limiting rule](https://developers.cloudflare.com/waf/rate-limiting-rules/) for `/rpc` in the Cloudflare dashboard (this needs a custom domain).
+
+## Android Releases
+
+The **Build Android APK** workflow builds only release APKs, signed with your key. It fails if one of these repository secrets is missing; it never falls back to a debug build:
+
+| Secret | Content |
+| --- | --- |
+| `ANDROID_KEYSTORE_BASE64` | The keystore file, base64-encoded |
+| `ANDROID_KEYSTORE_PASSWORD` | Password of the keystore |
+| `ANDROID_KEY_ALIAS` | Name of the key, `webnano` below |
+| `ANDROID_KEY_PASSWORD` | Password of the key (same as the keystore's with the command below) |
+
+Create the key once, on your own computer and outside this repository (needs a JDK, the GitHub CLI and Bash; Git Bash on Windows works):
+
+```bash
+keytool -genkeypair -v -storetype PKCS12 -keystore webnano-release.keystore \
+  -alias webnano -keyalg RSA -keysize 4096 -validity 10000
+
+base64 < webnano-release.keystore | tr -d '\n' | gh secret set ANDROID_KEYSTORE_BASE64 --repo TruckerMatt/webnano
+gh secret set ANDROID_KEYSTORE_PASSWORD --repo TruckerMatt/webnano   # asks for the value
+gh secret set ANDROID_KEY_ALIAS --repo TruckerMatt/webnano --body webnano
+gh secret set ANDROID_KEY_PASSWORD --repo TruckerMatt/webnano        # the same password again
+```
+
+**Keep a backup of the keystore and its password.** Without them you can never update the installed app again.
+
+To release:
+
+1. Raise the version in `package.json`, `scripts/build.mjs` and `src/core/protocol.ts`. The Android `versionCode` is derived from it.
+2. Create a GitHub release with the tag `v<version>`. This starts the workflow, which attaches the APK. It can also be started by hand with an existing tag.
+
+An APK that is already attached to a release is never replaced.
+
 ## Development
 
 ```bash
 npm run typecheck   # strict TypeScript check
 npm test            # Vitest suite (vault, permissions, wallet queue, RPC, controller)
-npm run build       # builds dist/chrome and dist/firefox MV3 packages
+npm run build       # builds dist/chrome, dist/firefox and dist/pwa
 ```
 
 ## License
