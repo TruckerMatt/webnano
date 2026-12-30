@@ -1,5 +1,6 @@
 /**
- * Node answers that mean the block itself is unacceptable, so it cannot have been published.
+ * Errors by which a node says that the block itself is unacceptable. An honest node cannot have
+ * published it, but a dishonest one can, so this must never erase a payment or free its budget.
  * "Old block" and "Fork" are not here: our block may be the one the node already has. Neither is
  * "Gap previous": the node keeps such a block and can still accept it later.
  */

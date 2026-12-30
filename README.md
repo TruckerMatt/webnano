@@ -16,7 +16,7 @@ Pairs directly with **[Nano402](https://github.com/TruckerMatt/nano402)** (HTTP 
 
 - **Password-encrypted vault**: BIP39 mnemonic / seed encrypted at rest in `chrome.storage.local` using **PBKDF2-SHA256 (600,000 iterations) + AES-256-GCM**.
 - **Verified-state signing**: The balance and representative that go into a signed block come only from the account's own frontier block, whose hash and signature WebNano checks itself. For a receive, the sender's block and the block before it are checked the same way, and the amount is computed from them. If anything is missing or does not match, nothing is signed (`RPC_INTEGRITY_ERROR`). This holds for the extension, the web wallet, the Android app and custom RPC nodes.
-- **Unknown payments are not repeated blindly**: If a node times out or answers unclearly, the payment may still have been made. WebNano then reports `BROADCAST_AMBIGUOUS` with the block hash, keeps the site's budget reserved, marks the payment as unconfirmed, and looks it up on every refresh. An identical payment from the same site needs your approval until this is settled.
+- **Unknown payments are not repeated blindly**: Once a payment is signed and handed to a node, only the block in your own chain proves what became of it. A node can publish it and answer that it was rejected, lost or replaced. WebNano therefore keeps the hash of every such payment, shows it as unconfirmed or rejected, and leaves its amount in the site's budget. Before it signs the next payment, it looks for these hashes in your own verified chain. The same amount to the same recipient is not sent again until you were told about the earlier payment and confirmed.
 - **Ephemeral session unlock**: The unlocked key lives only in `chrome.storage.session` and is cleared when the browser closes or the wallet auto-locks. The auto-lock time (default 15 minutes) counts from the unlock or the last payment you approved. Payments that a site makes within its budget do not extend it, and it also applies after the computer or phone was asleep.
 - **Password change and reset**: Both are in Settings. A forgotten password cannot be recovered: delete the wallet (type `DELETE` to confirm) and import the recovery phrase again.
 - **Authoritative origin enforcement**: Content script never forwards page-supplied origins; the background worker derives origins exclusively from `sender.origin` / `sender.tab.url`.
@@ -27,7 +27,7 @@ Pairs directly with **[Nano402](https://github.com/TruckerMatt/nano402)** (HTTP 
 
 ### Known limits
 
-- **Your RPC node can still mislead you**, though not spend your money: it can hide payments, refuse to publish, show a wrong balance or history, or claim that an account does not exist. It also sees your address and IP address.
+- **Your RPC node can still mislead you.** It cannot change the amount or recipient of a payment, or make WebNano sign one that you or a site's budget did not allow. But it can hide payments, show a wrong balance or history, claim that an account does not exist, and report a payment as failed that it publishes, at once or later. If you then confirm paying again, you pay twice: look up the block hash with another node or explorer first. It also sees your address and IP address.
 - **Accounts whose latest block is a legacy (pre-2018) block** cannot be verified and are refused, and so are incoming payments whose sender's previous block is of that kind.
 - **The representative setting** applies to new accounts only. An opened account keeps its representative, because the one stated by a node is not trusted.
 - **Web wallet storage**: the encrypted wallet is in the browser's `localStorage`. WebNano asks the browser to keep it permanently, but the browser may refuse and delete it later. The recovery phrase is the only backup.
@@ -82,8 +82,10 @@ if (window.nano?.isWebNano) {
 | `code` | Meaning |
 | --- | --- |
 | `USER_REJECTED` | The user declined. Nothing was sent. |
-| `BROADCAST_FAILED` | Every node rejected the block. Nothing was sent. |
+| `BROADCAST_FAILED` | Every node that was asked rejected the block. **It can still go through** if a node kept it. Look up `hash` before you ask again. |
 | `BROADCAST_AMBIGUOUS` | **The payment may have been made.** Do not ask for it again; look up `hash` first. |
+| `ALREADY_PAID` | An earlier payment of the same amount to the same recipient, once reported as failed or unknown, went through. Nothing was sent now. `hash` is the earlier payment. |
+| `UNSETTLED_PAYMENT` | Such an earlier payment may still go through, and the user has not confirmed paying again. Nothing was sent now. |
 | `TIMEOUT`, `EXTENSION_ERROR` | No answer from the wallet within 5 minutes, or the connection to it broke. The payment may have been made, or may still be approved. |
 | `RPC_INTEGRITY_ERROR` | The node's data could not be verified. Nothing was signed. |
 
