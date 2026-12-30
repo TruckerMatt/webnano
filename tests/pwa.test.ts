@@ -260,6 +260,39 @@ describe("PaymentGuard", () => {
     expect(ledger.sends).toHaveLength(2);
   });
 
+  it("stops asking about a lost payment once another block took its place", async () => {
+    const { node, ledger, questions, records, guard, pay } = honest();
+    node.lose = true;
+    await pay(PRICE, "https://shop.example a");
+    node.lose = false;
+    guard.acknowledge(records.list()[0].hash);
+    await pay(5n);
+    for (const id of ["b", "c", "d"]) {
+      expect((await pay(PRICE, `https://shop.example ${id}`)).error).toBeUndefined();
+    }
+    expect(questions.length).toBeLessThanOrEqual(1);
+    expect(ledger.sends).toHaveLength(4);
+  });
+
+  it("does not trust an earlier search that found the place taken in another chain", async () => {
+    const { node, ledger, records, guard, pay, questions } = honest();
+    node.lose = true;
+    await pay(PRICE, "https://shop.example a");
+    node.lose = false;
+    // As if a node had shown another chain: in the real one, the place is free.
+    const [{ hash }] = records.list();
+    records.update(hash, { acknowledged: true, replaced: true, search: { top: "F".repeat(64) } });
+    expect((await pay(PRICE, "https://shop.example b")).error).toMatchObject({
+      code: "UNSETTLED_PAYMENT",
+      hash,
+    });
+    expect(ledger.sends).toEqual([]);
+    await pay(PRICE, "https://shop.example b");
+    expect(questions).toHaveLength(1);
+    expect(ledger.sends).toHaveLength(1);
+    expect(guard.open(ME.address)).toEqual([]);
+  });
+
   it("publishes nothing if another tab signs the same block meanwhile", async () => {
     const { node, ledger, records, pay } = honest();
     node.lose = true;

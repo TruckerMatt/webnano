@@ -129,6 +129,7 @@ const toEarlierSend = (entry: ActivityEntry): EarlierSend => ({
   to: entry.counterparty ?? "",
   amountRaw: entry.amountRaw,
   ...(entry.search ? { search: entry.search } : {}),
+  ...(entry.replaced ? { replaced: true } : {}),
   ...(entry.late ? { state: "late" } : entry.rejected ? { state: "rejected" } : {}),
 });
 
@@ -138,6 +139,7 @@ function settled(entry: ActivityEntry, late: boolean): ActivityEntry {
     unsettled: _unsettled,
     previous: _previous,
     search: _search,
+    replaced: _replaced,
     rejected: _rejected,
     acknowledged: _acknowledged,
     late: _late,
@@ -347,12 +349,14 @@ export class WebNanoController {
 
   /**
    * Earlier sends that this payment would repeat, whoever asked for them. For a site that includes
-   * dismissed ones: they can still go through, and the user may not think of them there.
+   * dismissed ones: they can still go through, and the user may not think of them there. Leaves out
+   * those that cannot go through along with it: `dropped`, or if not given, what the last search found.
    */
   private async repeatedSends(
     to: string,
     amountRaw: bigint,
-    bySite: boolean
+    bySite: boolean,
+    dropped?: string[]
   ): Promise<ActivityEntry[]> {
     return ((await this.storage.getLocal("activity")) ?? []).filter(
       (entry) =>
@@ -360,6 +364,7 @@ export class WebNanoController {
         entry.counterparty === to &&
         entry.amountRaw === amountRaw.toString() &&
         !this.sending.has(entry.id) &&
+        !(dropped ? dropped.includes(entry.hash) : entry.replaced) &&
         (isOpenSend(entry) || (bySite && entry.unsettled))
     );
   }
@@ -374,6 +379,7 @@ export class WebNanoController {
         return {
           ...entry,
           ...(search ? { search } : {}),
+          ...(search ? { replaced: found.dropped.includes(entry.hash) } : {}),
           ...(found.dropped.includes(entry.hash) ? { rejected: true } : {}),
         };
       })
@@ -421,10 +427,19 @@ export class WebNanoController {
         account,
         { to, amountRaw },
         {
-          earlier: async () => (await this.openSends()).filter((e) => !e.late).map(toEarlierSend),
+          // Also those left out above because of the last search: this chain may be another one.
+          earlier: async () =>
+            ((await this.storage.getLocal("activity")) ?? [])
+              .filter((e) => e.unsettled && !this.sending.has(e.id) && (isOpenSend(e) || e.replaced))
+              .map(toEarlierSend),
           beforeSigning: async (found) => {
             const { origin } = details;
-            const like = await this.repeatedSends(to, amountRaw, origin !== undefined);
+            const like = await this.repeatedSends(
+              to,
+              amountRaw,
+              origin !== undefined,
+              found.dropped
+            );
             const check = (entries: ActivityEntry[]) =>
               assertNotRepeated(
                 entries.map(toEarlierSend),
@@ -487,8 +502,9 @@ export class WebNanoController {
       await this.settleActivity(generation, entryId, "sent").catch(() => undefined);
       this.sending.delete(entryId);
     }
-    // The search before signing has just covered the earlier sends.
-    await this.refreshBalance(false).catch(() => undefined);
+    // The search before signing has just covered the earlier sends, except dismissed ones. If the user
+    // was asked because of one, find out whether that is needed again next time.
+    await this.refreshBalance(Boolean(warned?.size)).catch(() => undefined);
     return result;
   }
 

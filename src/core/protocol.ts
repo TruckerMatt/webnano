@@ -52,6 +52,8 @@ export interface ActivityEntry {
   search?: SearchProgress;
   /** With `unsettled`: nodes said that it is dead. They can be wrong, or lie. */
   rejected?: boolean;
+  /** Another block has its place in the chain, says the latest search (see `SearchResult.dropped`). */
+  replaced?: boolean;
   /** It went through, but only after the wallet had reported something else. */
   late?: boolean;
   /** The user knew about this send and chose to pay the same again. */

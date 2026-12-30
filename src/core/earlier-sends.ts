@@ -14,6 +14,8 @@ export interface EarlierSend {
   /** "rejected": nodes said no. "late": it went through after all, which the user may not know. */
   state?: "rejected" | "late";
   search?: SearchProgress;
+  /** See `SearchResult.dropped`; from the latest search. */
+  replaced?: boolean;
 }
 
 /**
@@ -29,7 +31,11 @@ export interface SearchProgress {
 export interface SearchResult {
   /** Hashes of sends that are part of the chain. */
   landed: string[];
-  /** Hashes of sends whose place in the chain a confirmed block of ours has taken. */
+  /**
+   * Hashes of sends whose place in the searched chain a confirmed block of ours has taken. A payment
+   * built on this chain and such a send can never both go through, even if the node lies about the
+   * chain. For another chain this says nothing, so it has to be found again before each payment.
+   */
   dropped: string[];
   /** What to store for the sends that were not found. */
   progress: Map<string, SearchProgress>;

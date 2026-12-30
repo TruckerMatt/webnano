@@ -362,7 +362,10 @@ export class WalletService {
           stopAt(send);
         } else if (hash === send.search?.top && hash !== send.search.next) {
           if (send.search.next) goTo(send.search.next, send);
-          else stopAt(send);
+          else {
+            if (send.replaced) result.dropped.push(send.hash);
+            stopAt(send);
+          }
         } else {
           open.push(send);
         }

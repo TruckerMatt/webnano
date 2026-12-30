@@ -145,15 +145,17 @@ export class PaymentGuard {
 
   /**
    * Earlier sends that this payment would repeat. For a payment request that includes dismissed ones
-   * that can still go through, and one that is known to have paid this very request.
+   * that can still go through, and one that is known to have paid this very request. Leaves out those
+   * that cannot go through along with it: `dropped`, or if not given, what the last search found.
    */
-  openLike(payment: Payment): UnsettledSend[] {
+  openLike(payment: Payment, dropped?: string[]): UnsettledSend[] {
     const to = normalizeNanoAddress(payment.to);
     return this.records.list(payment.from).filter(
       (s) =>
         s.to === to &&
         s.amountRaw === payment.amountRaw.toString() &&
         !this.running.has(s.hash) &&
+        !(dropped ? dropped.includes(s.hash) : s.replaced) &&
         (!s.acknowledged ||
           (payment.request !== undefined &&
             (s.state !== "late" || s.request === payment.request)))
@@ -175,7 +177,7 @@ export class PaymentGuard {
       send.hash,
       send.state === "rejected" ? undefined : send.previous
     );
-    if (status === "sent") this.records.update(send.hash, { state: "late", acknowledged: false });
+    if (status === "sent") this.records.update(send.hash, { state: "late", acknowledged: false, replaced: false });
     if (status === "dropped") this.records.update(send.hash, { state: "rejected" });
     return status;
   }
@@ -188,11 +190,14 @@ export class PaymentGuard {
   private apply(found: SearchResult): void {
     this.records.apply((s) => {
       if (s.state === "late") return s;
-      if (found.landed.includes(s.hash)) return { ...s, state: "late", acknowledged: false };
+      if (found.landed.includes(s.hash)) {
+        return { ...s, state: "late", acknowledged: false, replaced: false };
+      }
       const search = found.progress.get(s.hash);
       return {
         ...s,
         ...(search ? { search } : {}),
+        ...(search ? { replaced: found.dropped.includes(s.hash) } : {}),
         ...(found.dropped.includes(s.hash) ? { state: "rejected" } : {}),
       };
     });
@@ -273,9 +278,15 @@ export class PaymentGuard {
           earlier: () =>
             this.records
               .list(account.address)
-              .filter((s) => s.state !== "late" && !s.acknowledged && !this.running.has(s.hash)),
+              .filter(
+                (s) =>
+                  s.state !== "late" &&
+                  // Also those left out of the question: this chain may be another one.
+                  (!s.acknowledged || s.replaced) &&
+                  !this.running.has(s.hash)
+              ),
           beforeSigning: (found) => {
-            const like = this.openLike(payment);
+            const like = this.openLike(payment, found.dropped);
             if (found.landed.length + found.progress.size > 0) this.apply(found);
             assertNotRepeated(like, { to, amountRaw }, found.landed, warned);
             assertNotTooMany(this.open(account.address).length);

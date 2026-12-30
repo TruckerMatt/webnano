@@ -329,10 +329,22 @@ describe("one block is one payment", () => {
 
   /** The first payment gets lost on the way, or lands without an answer. */
   async function losing(lands: boolean, bySite = true) {
-    const node = { lose: true, lag: "" };
+    const node: {
+      lose: boolean;
+      lag: string;
+      swallow?: boolean;
+      kept?: { hash: string; block: Record<string, string> };
+    } = { lose: true, lag: "" };
     const wallet = await extensionWallet((body) => {
       if (node.lag && body.action === "account_info") {
         return { frontier: node.lag, balance: "1", representative: SHOP };
+      }
+      if (node.swallow && body.action === "process") {
+        node.kept = { hash: computeStateBlockHash(body.block)!, block: body.block };
+        return { hash: node.kept.hash };
+      }
+      if (node.swallow && body.action === "block_info" && body.hash === node.kept?.hash) {
+        return { confirmed: "true", contents: node.kept!.block };
       }
       if (node.lose && body.action === "block_info" && wallet.ledger.sends.length > 0) return "timeout";
       if (!node.lose || body.action !== "process") return undefined;
@@ -352,6 +364,14 @@ describe("one block is one payment", () => {
   }
 
   type Wallet = Awaited<ReturnType<typeof losing>>;
+  async function approveIfAsked(w: Wallet, controller: typeof w.controller) {
+    const site = outcome(controller.handleProviderRequest(SITE, "send", PAY));
+    const first = await Promise.race([site, w.popup()]);
+    if (typeof first === "string") {
+      await controller.resolvePendingRequest(first, { approved: true });
+    }
+    expect((await site).error).toBeUndefined();
+  }
   /** One request, one approval. */
   async function approveOnce(w: Wallet, controller: typeof w.controller, origin: string) {
     const n = w.popups.length + 1;
@@ -386,6 +406,60 @@ describe("one block is one payment", () => {
           expect(w.ledger.sends).toHaveLength(2);
         });
       }
+    }
+  }
+
+  for (const dismissed of [false, true]) {
+    for (const restart of [false, true]) {
+      it(`auto-approves again once another block took the place of a lost payment${dismissed ? ", dismissed" : ""}${restart ? ", worker restarted" : ""}`, async () => {
+        const w = await losing(false);
+        if (dismissed) {
+          const { activity } = await w.controller.getState();
+          await w.controller.acknowledgeSends(activity.map((e) => e.id));
+        }
+        await w.controller.manualSend({ ...PAY, amountRaw: "5" });
+        const controller = restart ? w.makeController() : w.controller;
+        await approveIfAsked(w, controller);
+        const asked = w.popups.length;
+        expect(asked).toBeLessThanOrEqual(1);
+        for (let i = 0; i < 3; i++) {
+          expect((await outcome(controller.handleProviderRequest(SITE, "send", PAY))).error).toBeUndefined();
+        }
+        expect(w.popups).toHaveLength(asked);
+        expect(w.ledger.sends).toHaveLength(5);
+        expect(w.ledger.sends.map((s) => s.hash)).not.toContain(w.lost);
+      });
+    }
+  }
+
+  for (const landed of [true, false]) {
+    for (const restart of [false, true]) {
+      it(`still asks when the node only claimed that the place was taken: ${landed ? "it was paid" : "it is free"}${restart ? ", worker restarted" : ""}`, async () => {
+        const w = await losing(landed);
+        const place = (await w.controller.getState()).activity[0].previous!;
+        // The node shows a chain in which another block of ours, which it kept, has the place.
+        w.node.lag = place;
+        w.node.swallow = true;
+        await outcome(w.controller.manualSend({ ...PAY, amountRaw: "5" }));
+        expect(w.node.kept).toBeDefined();
+        w.node.lag = w.node.kept!.hash;
+        await w.controller.refreshBalance();
+        const before = (await w.controller.getState()).activity.find((e) => e.hash === w.lost)!;
+        await w.controller.acknowledgeSends([before.id]);
+        expect(before.replaced).toBe(true);
+        // Then the truth comes out.
+        w.node.swallow = false;
+        w.node.lag = "";
+        const controller = restart ? w.makeController() : w.controller;
+        const count = w.ledger.sends.length;
+        const { error } = await outcome(controller.handleProviderRequest(SITE, "send", PAY));
+        expect(error).toMatchObject({ code: landed ? "ALREADY_PAID" : "UNSETTLED_PAYMENT", hash: w.lost });
+        expect(w.ledger.sends).toHaveLength(count);
+        if (landed) return;
+        // Now that this is known, the popup asks first.
+        expect((await approveOnce(w, controller, SITE)).reason).toBe("UNSETTLED_PAYMENT");
+        expect(w.ledger.sends).toHaveLength(1);
+      });
     }
   }
 
