@@ -88,6 +88,7 @@ export interface ControllerHooks {
 
 interface InternalPendingRequest {
   view: PendingApprovalView;
+  executing?: boolean;
   execute?: (decision: ApprovalDecision) => Promise<unknown>;
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
@@ -343,7 +344,15 @@ export class WebNanoController {
     }
 
     // Execute action while keeping pending request alive in case of recoverable error (e.g. WALLET_LOCKED).
-    const result = req.execute ? await req.execute(decision) : decision;
+    // Mark executing=true so closing the popup window mid-broadcast cannot emit a false USER_REJECTED.
+    req.executing = true;
+    let result: unknown;
+    try {
+      result = req.execute ? await req.execute(decision) : decision;
+    } catch (err) {
+      req.executing = false;
+      throw err;
+    }
 
     this.pending.delete(id);
     await this.storage.setSession("pendingApproval", null);
@@ -353,7 +362,7 @@ export class WebNanoController {
 
   rejectPendingById(id: string, reason = "Approval popup closed"): void {
     const req = this.pending.get(id);
-    if (!req) return;
+    if (!req || req.executing) return;
     this.pending.delete(id);
     void this.storage.setSession("pendingApproval", null).catch(() => undefined);
     req.reject(new WebNanoError("USER_REJECTED", reason));
@@ -758,7 +767,10 @@ export class WebNanoController {
           throw new WebNanoError("WALLET_LOCKED", "Wallet is locked");
         }
         const settings = await this.getSettings();
-        await this.hooks.resetAutoLock?.(settings.autoLockMinutes);
+        // Auto-approved sends must NOT extend the wallet auto-lock timer!
+        if (!autoApproved) {
+          await this.hooks.resetAutoLock?.(settings.autoLockMinutes);
+        }
 
         const svc = await this.getWalletService();
         const result = await svc.send(activeAccount, {

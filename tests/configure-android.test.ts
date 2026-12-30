@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 // @ts-expect-error ESM helper script without .d.ts
-import { patchAndroidManifest } from "../scripts/configure-android.mjs";
+import { patchAndroidManifest, patchBuildGradle } from "../scripts/configure-android.mjs";
 
 const SAMPLE_MANIFEST = `<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
@@ -31,5 +31,15 @@ describe("configure-android patchAndroidManifest", () => {
     expect(twice).toBe(once);
     expect(twice.match(/android\.permission\.CAMERA/g)).toHaveLength(1);
     expect(twice.match(/android:scheme="nano"/g)).toHaveLength(1);
+  });
+
+  it("patches build.gradle with env-based release signing config idempotently", () => {
+    const sample = `android {\n    buildTypes {\n        release {\n            minifyEnabled false\n        }\n    }\n}`;
+    const once = patchBuildGradle(sample);
+    expect(once).toContain("signingConfigs {");
+    expect(once).toContain("ANDROID_KEYSTORE_PATH");
+    expect(once).toContain("signingConfig signingConfigs.release");
+    const twice = patchBuildGradle(once);
+    expect(twice).toBe(once);
   });
 });

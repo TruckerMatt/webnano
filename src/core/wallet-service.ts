@@ -1,16 +1,24 @@
 import { block as nanoBlock } from "nanocurrency-web";
+import { computeStateBlockHash } from "./blake2b";
 import {
   DEFAULT_REPRESENTATIVE,
   WebNanoError,
   type BalanceInfo,
   type SendResult,
 } from "./protocol";
-import { sanitizeCanonicalBlock, type NanoWalletRpcClient } from "./rpc";
+import { sanitizeCanonicalBlock, type NanoStateBlock, type NanoWalletRpcClient } from "./rpc";
 import { isValidNanoAddress, normalizeNanoAddress, rawToXno } from "./units";
 import type { DerivedAccount } from "./vault";
+import {
+  verifyFrontierBlock,
+  verifyReceivableSource,
+  verifyStateBlock,
+} from "./verified-state";
 
 const ZERO_HASH = "0".repeat(64);
 const ALREADY_PROCESSED_RE = /old block|already exists|already known/i;
+const DEFINITIVE_REJECT_RE =
+  /bad signature|bad work|insufficient|unreceivable|negative|invalid block|not found|fork/i;
 const RECEIVE_BATCH_LIMIT = 20;
 
 export interface ReceivePendingResult {
@@ -20,6 +28,75 @@ export interface ReceivePendingResult {
   hasMore: boolean;
   /** Populated if a later pending block failed after earlier blocks succeeded. */
   error?: string;
+}
+
+async function verifyBroadcastLanded(
+  rpc: NanoWalletRpcClient,
+  expectedHash: string,
+  expectedAccount: string
+): Promise<boolean> {
+  try {
+    const info = await rpc.blockInfo(expectedHash);
+    if (!info || info.contents === undefined) return false;
+    verifyStateBlock(info.contents, expectedHash, expectedAccount);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function broadcastWithVerification(
+  rpc: NanoWalletRpcClient,
+  canonical: NanoStateBlock,
+  subtype: "send" | "receive" | "open",
+  accountAddress: string
+): Promise<{ hash: string; alreadyProcessed?: boolean }> {
+  const expectedHash = computeStateBlockHash(canonical);
+  if (!expectedHash) {
+    throw new WebNanoError("INTERNAL_ERROR", "Failed to compute canonical state block hash");
+  }
+
+  let proc: { hash?: string; error?: string };
+  try {
+    proc = await rpc.process(canonical, subtype);
+  } catch (err) {
+    // Lost broadcast reply: check on-chain before assuming failure!
+    if (await verifyBroadcastLanded(rpc, expectedHash, accountAddress)) {
+      return { hash: expectedHash };
+    }
+    throw new WebNanoError(
+      "BROADCAST_AMBIGUOUS",
+      `Broadcast outcome unknown for ${expectedHash}: ${err instanceof Error ? err.message : "network error"}. Check your history before retrying.`
+    );
+  }
+
+  if (proc.hash) {
+    if (proc.hash.toUpperCase() !== expectedHash) {
+      if (await verifyBroadcastLanded(rpc, expectedHash, accountAddress)) {
+        return { hash: expectedHash };
+      }
+      throw new WebNanoError(
+        "BROADCAST_AMBIGUOUS",
+        `RPC returned mismatched hash for ${expectedHash}. Check your history before retrying.`
+      );
+    }
+    return { hash: expectedHash };
+  }
+
+  const errMsg = proc.error ?? `Failed to process ${subtype} block`;
+  if (await verifyBroadcastLanded(rpc, expectedHash, accountAddress)) {
+    return { hash: expectedHash };
+  }
+  if (subtype !== "send" && ALREADY_PROCESSED_RE.test(errMsg)) {
+    return { hash: expectedHash, alreadyProcessed: true };
+  }
+  if (DEFINITIVE_REJECT_RE.test(errMsg) && !ALREADY_PROCESSED_RE.test(errMsg)) {
+    throw new WebNanoError("BROADCAST_FAILED", errMsg);
+  }
+  throw new WebNanoError(
+    "BROADCAST_AMBIGUOUS",
+    `Broadcast outcome unknown for ${expectedHash}: ${errMsg}. Check your history before retrying.`
+  );
 }
 
 export class WalletService {
@@ -96,22 +173,38 @@ export class WalletService {
         };
       }
 
-      let currentBalance = BigInt(info.balance || "0");
-      let currentFrontier = info.unopened ? ZERO_HASH : info.frontier;
+      // NEVER trust account_info.balance or representative without verifying the signed frontier block!
+      let currentBalance = 0n;
+      let currentFrontier = ZERO_HASH;
       let unopened = info.unopened;
-      const representative = info.unopened
-        ? this.defaultRepresentative
-        : info.representative || this.defaultRepresentative;
+      let representative = this.defaultRepresentative;
+
+      if (!info.unopened) {
+        const verifiedFrontier = await verifyFrontierBlock(
+          this.rpc,
+          account.address,
+          info.frontier
+        );
+        currentBalance = verifiedFrontier.balance;
+        currentFrontier = verifiedFrontier.frontier;
+        representative = verifiedFrontier.representative;
+      }
 
       let totalReceived = 0n;
       const hashes: string[] = [];
 
-      for (const [pendingHash, rec] of entries) {
-        if (!/^\d+$/.test(rec.amount)) continue;
+      for (const [pendingHash] of entries) {
         const subtype = unopened ? "open" : "receive";
         const workTarget = unopened ? account.publicKey : currentFrontier;
 
         try {
+          // Verify source send block + sender previous block and derive amount locally!
+          const verifiedRec = await verifyReceivableSource(
+            this.rpc,
+            account.address,
+            pendingHash
+          );
+
           const work = await this.rpc.workGenerate(workTarget, subtype);
           const signed = nanoBlock.receive(
             {
@@ -119,38 +212,28 @@ export class WalletService {
               toAddress: account.address,
               representativeAddress: representative,
               frontier: currentFrontier,
-              transactionHash: pendingHash.toUpperCase(),
-              amountRaw: rec.amount,
+              transactionHash: verifiedRec.hash,
+              amountRaw: verifiedRec.amount.toString(),
               work,
             },
             account.privateKey
           );
 
           const canonical = sanitizeCanonicalBlock(signed);
-          const proc = await this.rpc.process(canonical, subtype);
-          if (!proc.hash) {
-            if (proc.error && ALREADY_PROCESSED_RE.test(proc.error)) {
-              continue;
-            }
-            const msg =
-              proc.error ?? `Failed to process ${subtype} block for ${pendingHash}`;
-            if (hashes.length > 0) {
-              return {
-                receivedCount: hashes.length,
-                totalReceivedRaw: totalReceived.toString(),
-                hashes,
-                hasMore: true,
-                error: msg,
-              };
-            }
-            throw new WebNanoError("BROADCAST_FAILED", msg);
+          const proc = await broadcastWithVerification(
+            this.rpc,
+            canonical,
+            subtype,
+            account.address
+          );
+          if (proc.alreadyProcessed) {
+            continue;
           }
 
-          const receivedAmount = BigInt(rec.amount);
-          currentBalance += receivedAmount;
-          currentFrontier = proc.hash.toUpperCase();
+          currentBalance += verifiedRec.amount;
+          currentFrontier = proc.hash;
           unopened = false;
-          totalReceived += receivedAmount;
+          totalReceived += verifiedRec.amount;
           hashes.push(currentFrontier);
         } catch (err) {
           if (hashes.length > 0) {
@@ -200,22 +283,27 @@ export class WalletService {
         );
       }
 
-      const currentBalance = BigInt(info.balance || "0");
-      if (currentBalance < params.amountRaw) {
+      // NEVER trust account_info.balance or representative — verify signed frontier block locally!
+      const verified = await verifyFrontierBlock(
+        this.rpc,
+        account.address,
+        info.frontier
+      );
+      if (verified.balance < params.amountRaw) {
         throw new WebNanoError(
           "INSUFFICIENT_BALANCE",
-          `Insufficient balance: have ${rawToXno(currentBalance)} XNO, need ${rawToXno(params.amountRaw)} XNO`
+          `Insufficient balance: have ${rawToXno(verified.balance)} XNO, need ${rawToXno(params.amountRaw)} XNO`
         );
       }
 
-      const work = await this.rpc.workGenerate(info.frontier, "send");
+      const work = await this.rpc.workGenerate(verified.frontier, "send");
       const signed = nanoBlock.send(
         {
-          walletBalanceRaw: currentBalance.toString(),
+          walletBalanceRaw: verified.balance.toString(),
           fromAddress: account.address,
           toAddress: normalizedTo,
-          representativeAddress: info.representative || this.defaultRepresentative,
-          frontier: info.frontier,
+          representativeAddress: verified.representative,
+          frontier: verified.frontier,
           amountRaw: params.amountRaw.toString(),
           work,
         },
@@ -223,16 +311,15 @@ export class WalletService {
       );
 
       const canonical = sanitizeCanonicalBlock(signed);
-      const proc = await this.rpc.process(canonical, "send");
-      if (!proc.hash) {
-        throw new WebNanoError(
-          "BROADCAST_FAILED",
-          proc.error ?? "Failed to broadcast send block"
-        );
-      }
+      const proc = await broadcastWithVerification(
+        this.rpc,
+        canonical,
+        "send",
+        account.address
+      );
 
       return {
-        hash: proc.hash.toUpperCase(),
+        hash: proc.hash,
         block: canonical,
         amountRaw: params.amountRaw.toString(),
         to: normalizedTo,

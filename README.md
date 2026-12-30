@@ -8,11 +8,14 @@ Pairs directly with **[Nano402](https://github.com/TruckerMatt/nano402)** (HTTP 
 
 **Live Demo:** https://nano402-edge.betatestermatt.workers.dev · **Prebuilt Downloads:** [WebNano v0.1.1 (Android APK, Chrome & Firefox ZIPs)](https://github.com/TruckerMatt/webnano/releases/tag/v0.1.1)
 
+> **Android Upgrade Notice:** Earlier `v0.1.1` Android APKs were debug-signed. Future releases use a permanent release keystore (`ANDROID_KEYSTORE_*` CI secrets)—back up your recovery phrase before uninstalling the debug APK to switch to a release-signed build.
+
 ---
 
 ## Security Model
 
-- **Password-encrypted vault**: BIP39 mnemonic / seed encrypted at rest in `chrome.storage.local` using **PBKDF2-SHA256 (310,000 iterations) + AES-256-GCM**.
+- **Password-encrypted vault**: BIP39 mnemonic / seed encrypted at rest in `chrome.storage.local` using **PBKDF2-SHA256 (600,000 iterations) + AES-256-GCM**.
+- **Verified-state signing**: Before signing any `send`, `open`, or `receive` block, WebNano fetches the frontier (and for receives, the sender's send + previous blocks) via `block_info`, recomputes the canonical 176-byte BLAKE2b state-block hashes, and verifies Ed25519-BLAKE2b-512 signatures locally—preventing a dishonest RPC from stealing balances via falsified `account_info` or `receivable` amounts.
 - **Ephemeral session unlock**: Unlocked secret lives only in `chrome.storage.session` and clears automatically on browser close or configurable `chrome.alarms` auto-lock (default 15 minutes).
 - **Authoritative origin enforcement**: Content script never forwards page-supplied origins; the background worker derives origins exclusively from `sender.origin` / `sender.tab.url`.
 - **Per-origin auto-approve budgets**: Separate **per-transaction XNO cap** and **rolling 24-hour daily budget** per site (`0` = always prompt).

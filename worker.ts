@@ -17,6 +17,30 @@ const ALLOWED_ACTIONS = new Set([
 const MAX_RPC_BODY_BYTES = 32 * 1024;
 const MAX_LIST_COUNT = 50;
 const RPC_TIMEOUT_MS = 10_000;
+const RPC_RATE_LIMIT_PER_MIN = 120;
+const MAX_RATE_BUCKETS = 4096;
+const rpcRateBuckets = new Map<string, { tokens: number; lastRefillMs: number }>();
+
+function allowRpcRate(ip: string): boolean {
+  const now = Date.now();
+  let bucket = rpcRateBuckets.get(ip);
+  if (bucket) {
+    rpcRateBuckets.delete(ip);
+    const elapsedMin = Math.max(0, (now - bucket.lastRefillMs) / 60_000);
+    bucket.lastRefillMs = now;
+    bucket.tokens = Math.min(RPC_RATE_LIMIT_PER_MIN, bucket.tokens + elapsedMin * RPC_RATE_LIMIT_PER_MIN);
+  } else {
+    if (rpcRateBuckets.size >= MAX_RATE_BUCKETS) {
+      const oldest = rpcRateBuckets.keys().next().value;
+      if (oldest !== undefined) rpcRateBuckets.delete(oldest);
+    }
+    bucket = { tokens: RPC_RATE_LIMIT_PER_MIN, lastRefillMs: now };
+  }
+  rpcRateBuckets.set(ip, bucket);
+  if (bucket.tokens < 1) return false;
+  bucket.tokens -= 1;
+  return true;
+}
 const RETRIABLE_RPC_ERROR_RE =
   /rate.?limit|too many|disabled|not allowed|not supported|unavailable|timeout|timed out|overloaded|connection error|fetcherror/i;
 
@@ -134,12 +158,19 @@ async function handleRpcProxy(request: Request, env: Env): Promise<Response> {
     );
   }
 
+  const clientIp = request.headers.get("CF-Connecting-IP") ?? "unknown";
+  if (!allowRpcRate(clientIp)) {
+    return Response.json(
+      { error: "Too many RPC requests" },
+      { status: 429, headers: { "Cache-Control": "no-store", "Retry-After": "60" } }
+    );
+  }
+
   // Bound list query sizes to prevent upstream amplification (default to MAX_LIST_COUNT when omitted)
-  let forwardBody = rawBody;
+  // Always re-serialize bodyObj so duplicate JSON keys cannot smuggle disallowed actions!
   if (action === "account_history" || action === "receivable") {
     if (bodyObj.count === undefined) {
       bodyObj.count = String(MAX_LIST_COUNT);
-      forwardBody = JSON.stringify(bodyObj);
     } else {
       const countStr = String(bodyObj.count);
       if (!/^\d+$/.test(countStr)) {
@@ -157,6 +188,7 @@ async function handleRpcProxy(request: Request, env: Env): Promise<Response> {
       }
     }
   }
+  const forwardBody = JSON.stringify(bodyObj);
 
   const rpcUrls = (env.NANO_RPC_URL || DEFAULT_RPC_URLS)
     .split(",")

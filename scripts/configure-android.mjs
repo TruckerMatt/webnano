@@ -38,6 +38,40 @@ export function patchAndroidManifest(xml) {
   return out;
 }
 
+const RELEASE_SIGNING_BLOCK = `    signingConfigs {
+        release {
+            def ksPath = System.getenv("ANDROID_KEYSTORE_PATH")
+            if (ksPath) {
+                storeFile file(ksPath)
+                storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                keyAlias System.getenv("ANDROID_KEY_ALIAS")
+                keyPassword System.getenv("ANDROID_KEY_PASSWORD")
+            }
+        }
+    }
+`;
+
+/**
+ * Idempotently patches Capacitor's android/app/build.gradle to configure
+ * permanent release signing via ANDROID_KEYSTORE_* environment variables.
+ */
+export function patchBuildGradle(gradle) {
+  let out = gradle;
+  if (!out.includes("ANDROID_KEYSTORE_PATH")) {
+    out = out.replace(
+      /(buildTypes\s*\{)/,
+      `${RELEASE_SIGNING_BLOCK}\n    $1`
+    );
+  }
+  if (!out.includes("signingConfig signingConfigs.release")) {
+    out = out.replace(
+      /(buildTypes\s*\{[\s\S]*?release\s*\{)/,
+      `$1\n            if (System.getenv("ANDROID_KEYSTORE_PATH")) {\n                signingConfig signingConfigs.release\n            }`
+    );
+  }
+  return out;
+}
+
 async function main() {
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
   const rootDir = path.resolve(__dirname, "..");
@@ -65,6 +99,7 @@ async function main() {
       /versionName\s+"[^"]+"/,
       `versionName "${pkg.version}"`
     );
+    gradle = patchBuildGradle(gradle);
     await writeFile(gradlePath, gradle, "utf8");
   } catch {
     // Skip if build.gradle path differs

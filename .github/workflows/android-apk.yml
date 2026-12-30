@@ -7,9 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "GitHub Release tag to attach APK to (e.g. v0.1.1)"
+        description: "GitHub Release tag to attach APK to (e.g. v0.1.2)"
         required: false
-        default: "v0.1.1"
+        default: ""
+      allow_debug:
+        description: "Build unsigned/debug APK if release keystore secrets are unset (testing only)"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -43,17 +48,38 @@ jobs:
       - name: Add Capacitor Android platform
         run: npx cap add android
 
-      - name: Configure Android manifest, icons & version
+      - name: Configure Android manifest, icons, signing & version
         run: node scripts/configure-android.mjs
 
       - name: Sync Capacitor Android project
         run: npx cap sync android
 
-      - name: Build debug APK
+      - name: Decode release keystore & build APK
         working-directory: android
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          if [ -n "${ANDROID_KEYSTORE_BASE64}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD}" ] && [ -n "${ANDROID_KEY_ALIAS}" ] && [ -n "${ANDROID_KEY_PASSWORD}" ]; then
+            KS_PATH="${RUNNER_TEMP}/webnano-release.keystore"
+            echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KS_PATH}"
+            export ANDROID_KEYSTORE_PATH="${KS_PATH}"
+            ./gradlew assembleRelease --no-daemon
+            echo "build_mode=release" >> "$GITHUB_OUTPUT"
+            echo "apk_src=android/app/build/outputs/apk/release/app-release.apk" >> "$GITHUB_ENV"
+            echo "apk_suffix=" >> "$GITHUB_ENV"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.allow_debug }}" = "true" ]; then
+            echo "::warning::Release keystore secrets missing; building debug APK because allow_debug=true"
+            ./gradlew assembleDebug --no-daemon
+            echo "apk_src=android/app/build/outputs/apk/debug/app-debug.apk" >> "$GITHUB_ENV"
+            echo "apk_suffix=-debug" >> "$GITHUB_ENV"
+          else
+            echo "::error::Missing ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD secrets. Refusing to publish a debug-signed release APK."
+            exit 1
+          fi
 
       - name: Prepare APK filename
         id: meta
@@ -66,9 +92,9 @@ jobs:
             TAG="v$(node -p "require('./package.json').version")"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          APK_NAME="webnano-${TAG}-android.apk"
+          APK_NAME="webnano-${TAG}-android${apk_suffix}.apk"
           echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
-          cp android/app/build/outputs/apk/debug/app-debug.apk "${APK_NAME}"
+          cp "${apk_src}" "${APK_NAME}"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
@@ -77,7 +103,7 @@ jobs:
           path: ${{ steps.meta.outputs.apk_name }}
 
       - name: Attach APK to GitHub Release
-        if: github.event_name == 'workflow_dispatch' && inputs.release_tag != '' || startsWith(github.ref, 'refs/tags/')
+        if: (github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && !inputs.allow_debug) || startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

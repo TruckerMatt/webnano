@@ -129,8 +129,10 @@ describe("WebNano PWA Worker (/rpc proxy & security headers)", () => {
     // Failover rpc1 (403) -> rpc2 (200 retriable error) -> rpc3 (200 OK)
     const origFetch = globalThis.fetch;
     const seen: string[] = [];
-    globalThis.fetch = (async (url: RequestInfo | URL) => {
+    const seenBodies: string[] = [];
+    globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
       seen.push(String(url));
+      seenBodies.push(String(init?.body ?? ""));
       if (String(url).includes("rpc1")) {
         return new Response(JSON.stringify({ error: "Forbidden" }), {
           status: 403,
@@ -145,6 +147,31 @@ describe("WebNano PWA Worker (/rpc proxy & security headers)", () => {
     }) as typeof fetch;
 
     try {
+      // Duplicate JSON key with disallowed action first must re-serialize safely (no rawBody smuggling!)
+      const dupSafe = await worker.fetch(
+        new Request("https://wallet.example/rpc", {
+          method: "POST",
+          headers: { ...jsonHeaders, Origin: "https://wallet.example" },
+          body: '{"action":"work_generate","action":"account_info","account":"nano_test"}',
+        }),
+        env
+      );
+      expect(dupSafe.status).toBe(200);
+      expect(seenBodies[0]).not.toContain("work_generate");
+      seen.length = 0;
+      seenBodies.length = 0;
+
+      // Duplicate JSON key with disallowed action last is rejected 403
+      const dupBlocked = await worker.fetch(
+        new Request("https://wallet.example/rpc", {
+          method: "POST",
+          headers: { ...jsonHeaders, Origin: "https://wallet.example" },
+          body: '{"action":"account_info","action":"work_generate"}',
+        }),
+        env
+      );
+      expect(dupBlocked.status).toBe(403);
+
       const ok = await worker.fetch(
         new Request("https://wallet.example/rpc", {
           method: "POST",

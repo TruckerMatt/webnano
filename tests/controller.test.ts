@@ -7,6 +7,7 @@ import {
 } from "../src/core/controller";
 import { MockNanoWalletRpcClient } from "../src/core/rpc";
 import { xnoToRaw } from "../src/core/units";
+import { type DerivedAccount } from "../src/core/vault";
 
 const MERCHANT =
   "nano_1b5ggqf3bue5urkm3k6xh9a5iwz6jsqi5d8kd3br5h1gomrmbjofn4a7e11d";
@@ -40,17 +41,26 @@ describe("WebNanoController", () => {
     rpc.setWorkDelayMs(10);
     const { adapter, session } = createMemoryStorage();
 
+    let autoLockResets = 0;
     const controller = new WebNanoController(adapter, {
       createRpc: () => rpc,
       pbkdf2Iterations: 500,
       minPbkdf2Iterations: 500,
+      resetAutoLock: async () => {
+        autoLockResets += 1;
+      },
       openApprovalPopup: async () => {
         throw new Error("Should not open popup for 1st auto-approved send");
       },
     });
 
     const { address } = await controller.createWallet("password123");
-    rpc.seedAccount(address, { balanceRaw: xnoToRaw("1") });
+    const unlockedAcct = (await adapter.getSession("unlockedAccount")) as DerivedAccount;
+    rpc.seedAccount(address, {
+      balanceRaw: xnoToRaw("1"),
+      privateKey: unlockedAcct.privateKey,
+    });
+    const resetsAfterCreate = autoLockResets;
 
     // Session storage must NOT contain mnemonic or seed!
     const sessionDump = JSON.stringify(Array.from(session.entries()));
@@ -78,6 +88,8 @@ describe("WebNanoController", () => {
     expect(fulfilled).toHaveLength(1);
     expect(rejected).toHaveLength(4);
     expect(rpc.processedBlocks).toHaveLength(1);
+    // Auto-approved send must NOT reset the auto-lock timer!
+    expect(autoLockResets).toBe(resetsAfterCreate);
   });
 
   it("prevents stale permission writeback, enforces single-flight approval, and validates settings/budgets", async () => {
@@ -99,7 +111,11 @@ describe("WebNanoController", () => {
     });
 
     const { address, mnemonic } = await controller.createWallet("password123");
-    rpc.seedAccount(address, { balanceRaw: xnoToRaw("1") });
+    const unlockedAcct2 = (await adapter.getSession("unlockedAccount")) as DerivedAccount;
+    rpc.seedAccount(address, {
+      balanceRaw: xnoToRaw("1"),
+      privateKey: unlockedAcct2.privateKey,
+    });
 
     // exportMnemonic requires password
     expect((await controller.exportMnemonic("password123")).mnemonic).toBe(
@@ -205,7 +221,11 @@ describe("WebNanoController", () => {
     });
 
     const { address } = await controller.createWallet("password123");
-    rpc.seedAccount(address, { balanceRaw: xnoToRaw("1") });
+    const unlockedAcct3 = (await adapter.getSession("unlockedAccount")) as DerivedAccount;
+    rpc.seedAccount(address, {
+      balanceRaw: xnoToRaw("1"),
+      privateKey: unlockedAcct3.privateKey,
+    });
     await controller.lock();
 
     const sendPromise = controller.handleProviderRequest(
@@ -224,6 +244,49 @@ describe("WebNanoController", () => {
     // Unlock and retry approval — succeeds cleanly!
     await controller.unlock("password123");
     await controller.resolvePendingRequest(popupId, { approved: true });
+    const result = (await sendPromise) as { hash: string };
+    expect(result.hash).toMatch(/^[0-9A-F]{64}$/);
+  });
+
+  it("ignores popup close (rejectPendingById) while an approved send is already executing", async () => {
+    const rpc = new MockNanoWalletRpcClient();
+    rpc.setWorkDelayMs(30);
+    const { adapter } = createMemoryStorage();
+    let popupId = "";
+    let popupReady!: () => void;
+    const popupOpened = new Promise<void>((r) => {
+      popupReady = r;
+    });
+
+    const controller = new WebNanoController(adapter, {
+      createRpc: () => rpc,
+      pbkdf2Iterations: 500,
+      minPbkdf2Iterations: 500,
+      openApprovalPopup: async (reqId) => {
+        popupId = reqId;
+        popupReady();
+      },
+    });
+
+    const { address } = await controller.createWallet("password123");
+    const unlockedAcct = (await adapter.getSession("unlockedAccount")) as DerivedAccount;
+    rpc.seedAccount(address, {
+      balanceRaw: xnoToRaw("1"),
+      privateKey: unlockedAcct.privateKey,
+    });
+
+    const sendPromise = controller.handleProviderRequest(
+      "https://shop.example",
+      "send",
+      { to: MERCHANT, amountXno: "0.005" }
+    );
+    await popupOpened;
+
+    const resolvePromise = controller.resolvePendingRequest(popupId, { approved: true });
+    // Simulate OS/user closing the popup window immediately after clicking Approve
+    controller.rejectPendingById(popupId, "Popup closed mid-broadcast");
+
+    await resolvePromise;
     const result = (await sendPromise) as { hash: string };
     expect(result.hash).toMatch(/^[0-9A-F]{64}$/);
   });
