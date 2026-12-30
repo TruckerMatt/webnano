@@ -21,7 +21,11 @@ describe("WebNano PWA Worker (/rpc proxy & security headers)", () => {
       ASSETS: { fetch: async () => new Response("nope", { status: 404 }) },
     };
 
-    const jsonHeaders = { "Content-Type": "application/json" };
+    // The proxy requires a same-origin Origin header, which browsers send with every POST.
+    const jsonHeaders = {
+      "Content-Type": "application/json",
+      Origin: "https://wallet.example",
+    };
 
     // GET rejected 405
     expect(
@@ -62,7 +66,7 @@ describe("WebNano PWA Worker (/rpc proxy & security headers)", () => {
         await worker.fetch(
           new Request("https://wallet.example/rpc", {
             method: "POST",
-            headers: { "Content-Type": "application/jsonfoo" },
+            headers: { ...jsonHeaders, "Content-Type": "application/jsonfoo" },
             body: JSON.stringify({ action: "account_info", account: "nano_test" }),
           }),
           env
@@ -76,7 +80,7 @@ describe("WebNano PWA Worker (/rpc proxy & security headers)", () => {
         await worker.fetch(
           new Request("https://wallet.example/rpc", {
             method: "POST",
-            headers: { "Content-Type": "text/plain" },
+            headers: { ...jsonHeaders, "Content-Type": "text/plain" },
             body: JSON.stringify({ action: "account_info", account: "nano_test" }),
           }),
           env
