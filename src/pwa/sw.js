@@ -1,4 +1,4 @@
-const CACHE_NAME = "webnano-pwa-v1";
+const CACHE_NAME = "webnano-pwa-v2";
 const SHELL_ASSETS = [
   "/",
   "/pwa.css",

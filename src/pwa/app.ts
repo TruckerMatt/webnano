@@ -33,6 +33,7 @@ import {
   type ParsedNanoPaymentRequest,
 } from "../core/uri";
 import {
+  changeVaultPassword,
   createNewWallet,
   decryptVault,
   deriveAccount,
@@ -41,8 +42,11 @@ import {
   type DerivedAccount,
   type EncryptedVault,
 } from "../core/vault";
+import { WebNanoError, type SendResult } from "../core/protocol";
 import { WalletService } from "../core/wallet-service";
+import { AutoLock } from "./auto-lock";
 import { startQrScanner, type QrScannerSession } from "./scanner";
+import { UnsettledSends, type UnsettledSend } from "./unsettled";
 
 const VAULT_STORAGE_KEY = "webnano_pwa_vault_v1";
 const SETTINGS_STORAGE_KEY = "webnano_pwa_settings_v1";
@@ -113,6 +117,23 @@ function loadVault(): EncryptedVault | null {
 function saveVault(vault: EncryptedVault | null): void {
   if (vault) localStorage.setItem(VAULT_STORAGE_KEY, JSON.stringify(vault));
   else localStorage.removeItem(VAULT_STORAGE_KEY);
+}
+
+/**
+ * Asks the browser not to evict the vault when space runs low. Browsers may refuse, so the recovery
+ * phrase stays the only real backup.
+ */
+function requestPersistentStorage(): void {
+  try {
+    void navigator.storage
+      ?.persist?.()
+      .then((granted) => {
+        state.storagePersisted = granted;
+      })
+      .catch(() => undefined);
+  } catch {
+    // Not supported
+  }
 }
 
 function loadSettings(): PwaSettings {
@@ -275,10 +296,12 @@ const state: {
   payRequest: ParsedNanoPaymentRequest | null;
   payCompleteHash: string | null;
   payError: string | null;
+  /** The payment of the open request, while its outcome is unknown. */
+  payUnknown: UnsettledSend | null;
+  storagePersisted: boolean | null;
   revealedSecret: string | null;
   scannerActive: boolean;
   scannerTarget: "send" | "pay";
-  autoLockTimer: ReturnType<typeof setTimeout> | null;
 } = {
   vault: loadVault(),
   unlockedAccount: null,
@@ -304,10 +327,11 @@ const state: {
   payRequest: initialPayRequest,
   payCompleteHash: null,
   payError: null,
+  payUnknown: null,
+  storagePersisted: null,
   revealedSecret: null,
   scannerActive: false,
   scannerTarget: "send",
-  autoLockTimer: null,
 };
 
 if (initialPayQuery && !initialPayQuery.amountRaw) {
@@ -362,24 +386,99 @@ function setFeedback(text: string, isError = false): void {
   render();
 }
 
-function clearAutoLockTimer(): void {
-  if (state.autoLockTimer !== null) {
-    clearTimeout(state.autoLockTimer);
-    state.autoLockTimer = null;
+const autoLock = new AutoLock(() => lockWallet("Wallet auto-locked after inactivity."));
+
+function bumpAutoLock(): void {
+  if (state.unlockedAccount) autoLock.bump(state.settings.autoLockMinutes);
+}
+
+/** The unlocked account, unless the auto-lock deadline has passed. */
+function activeAccount(): DerivedAccount | null {
+  autoLock.check();
+  return state.unlockedAccount;
+}
+
+const unsettledSends = new UnsettledSends(localStorage);
+/** Sends still running in this window: their outcome is not unknown yet. */
+const runningSends = new Set<string>();
+
+function unknownSends(from: string): UnsettledSend[] {
+  return unsettledSends.list(from).filter((s) => !runningSends.has(s.hash));
+}
+
+/** Looks up one send of unknown outcome and forgets it once settled. */
+async function checkUnsettled(send: UnsettledSend): Promise<"sent" | "dropped" | "unknown"> {
+  const status = await createWalletService().sendStatus(send.from, send.hash, send.previous);
+  if (status !== "unknown") unsettledSends.remove(send.hash);
+  return status;
+}
+
+/**
+ * Checks for an earlier identical payment of unknown outcome. Returns its hash if it went through,
+ * true if the user may pay now, and false if the user decided not to.
+ */
+async function clearedToPay(
+  from: string,
+  to: string,
+  amountRaw: bigint
+): Promise<string | boolean> {
+  const recipient = normalizeNanoAddress(to);
+  for (const earlier of unknownSends(from)) {
+    if (earlier.to !== recipient || earlier.amountRaw !== amountRaw.toString()) continue;
+    const status = await checkUnsettled(earlier);
+    if (status === "sent") return earlier.hash;
+    if (
+      status === "unknown" &&
+      !window.confirm(
+        "An earlier payment of the same amount to this recipient may have gone through, and the network cannot tell yet. Pay again anyway?"
+      )
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Sends, with the signed block's hash stored for as long as the outcome is unknown. */
+async function sendRecorded(
+  account: DerivedAccount,
+  to: string,
+  amountRaw: bigint
+): Promise<SendResult> {
+  let hash = "";
+  let unknown = false;
+  try {
+    return await createWalletService().send(
+      account,
+      { to, amountRaw },
+      {
+        onSigned: (signed) => {
+          unsettledSends.add({
+            hash: signed.hash,
+            previous: signed.previous,
+            from: account.address,
+            to: normalizeNanoAddress(to),
+            amountRaw: amountRaw.toString(),
+            ts: Date.now(),
+          });
+          hash = signed.hash;
+          runningSends.add(hash);
+        },
+      }
+    );
+  } catch (err) {
+    unknown = err instanceof WebNanoError && err.code === "BROADCAST_AMBIGUOUS";
+    throw err;
+  } finally {
+    if (hash) {
+      runningSends.delete(hash);
+      if (!unknown) unsettledSends.remove(hash);
+    }
   }
 }
 
-function bumpAutoLock(): void {
-  clearAutoLockTimer();
-  if (!state.unlockedAccount) return;
-  const ms = state.settings.autoLockMinutes * 60 * 1000;
-  state.autoLockTimer = setTimeout(() => {
-    lockWallet("Wallet auto-locked after inactivity.");
-  }, ms);
-}
-
 function lockWallet(reason?: string): void {
-  clearAutoLockTimer();
+  autoLock.clear();
   stopScanner();
   state.unlockedAccount = null;
   state.revealedSecret = null;
@@ -435,6 +534,7 @@ async function refreshWallet(autoReceiveIfAllowed = false): Promise<void> {
     ]);
     state.balance = bal;
     state.history = hist;
+    for (const send of unknownSends(address)) await checkUnsettled(send);
 
     if (
       autoReceiveIfAllowed &&
@@ -462,13 +562,14 @@ async function refreshWallet(autoReceiveIfAllowed = false): Promise<void> {
 }
 
 async function receivePending(silentIfEmpty = false): Promise<void> {
-  if (!state.unlockedAccount || state.busyReceiving) return;
+  const account = activeAccount();
+  if (!account || state.busyReceiving) return;
   state.busyReceiving = true;
   state.feedback = { text: "Generating local PoW & receiving pending XNO...", isError: false };
   render();
   try {
     const svc = createWalletService();
-    const res = await svc.receiveAllPending(state.unlockedAccount);
+    const res = await svc.receiveAllPending(account);
     if (res.receivedCount > 0) {
       state.feedback = {
         text: `Received ${res.receivedCount} block(s) (+${rawToXno(res.totalReceivedRaw)} XNO)${res.error ? ` — partial: ${res.error}` : ""}`,
@@ -522,6 +623,7 @@ function handleScannedText(rawText: string): void {
     state.payRequest = parsed;
     state.payCompleteHash = null;
     state.payError = null;
+    state.payUnknown = null;
     render();
     return;
   }
@@ -641,6 +743,7 @@ function handleDeepLinkUrl(rawUrl: string): void {
     state.payRequest = { ...parsed, isPayRequest: true };
     state.payCompleteHash = null;
     state.payError = null;
+    state.payUnknown = null;
     render();
     return;
   }
@@ -832,6 +935,7 @@ function buildOnboarding(): HTMLElement {
       try {
         const created = await createNewWallet(pw1.value);
         saveVault(created.vault);
+        requestPersistentStorage();
         state.vault = created.vault;
         state.unlockedAccount = created.account;
         state.backupMnemonic = created.secret.mnemonic ?? null;
@@ -901,6 +1005,7 @@ function buildOnboarding(): HTMLElement {
         ? await importWalletFromSeed(raw, pw.value)
         : await importWalletFromMnemonic(raw, pw.value);
       saveVault(imported.vault);
+      requestPersistentStorage();
       state.vault = imported.vault;
       state.unlockedAccount = imported.account;
       state.onboardingMode = "menu";
@@ -952,6 +1057,7 @@ function buildUnlockCard(heading = "Unlock WebNano"): HTMLElement {
         secret.seedType,
         secret.accountIndex
       );
+      requestPersistentStorage();
       bumpAutoLock();
       state.feedback = null;
       await refreshWallet(true);
@@ -963,7 +1069,139 @@ function buildUnlockCard(heading = "Unlock WebNano"): HTMLElement {
   };
 
   card.appendChild(form);
+  const forgot = el("button", {
+    className: "secondary full",
+    type: "button",
+    text: "Forgot password?",
+    onClick: () => forgot.replaceWith(buildResetCard()),
+  });
+  card.appendChild(forgot);
   return card;
+}
+
+function buildResetCard(): HTMLElement {
+  const card = el("div", { className: "card" });
+  card.appendChild(el("h3", { text: "Delete Wallet From This Device" }));
+  card.appendChild(
+    el("div", {
+      className: "feedback err",
+      text: "Without your recovery phrase or seed the funds are lost for good. Nobody can restore them. Your password does not help after deletion.",
+    })
+  );
+  card.appendChild(
+    el("label", { text: "I have my recovery phrase. Type DELETE to confirm" })
+  );
+  const input = el("input", { type: "text", placeholder: "DELETE" });
+  input.autocomplete = "off";
+  const btn = el("button", {
+    className: "danger full",
+    type: "button",
+    text: "Delete Wallet",
+    onClick: () => {
+      if (input.value !== "DELETE" || state.busySending || state.busyReceiving) return;
+      saveVault(null);
+      unsettledSends.clear();
+      state.vault = null;
+      state.balance = null;
+      state.history = [];
+      lockWallet("Vault removed.");
+    },
+  });
+  btn.disabled = true;
+  input.oninput = () => {
+    btn.disabled = input.value !== "DELETE";
+  };
+  card.appendChild(input);
+  card.appendChild(btn);
+  return card;
+}
+
+function buildPasswordCard(): HTMLElement {
+  const card = el("div", { className: "card" });
+  card.appendChild(el("h3", { text: "Change Password" }));
+  const [current, next, again] = [
+    "Current password",
+    "New password (8+ characters)",
+    "Confirm new password",
+  ].map((placeholder) => {
+    const input = el("input", { type: "password", placeholder });
+    card.appendChild(input);
+    return input;
+  });
+  const btn = el("button", {
+    className: "secondary full",
+    type: "button",
+    text: "Change Password",
+    onClick: async () => {
+      const vault = state.vault;
+      if (!vault) return;
+      if (next.value !== again.value) {
+        setFeedback("New passwords do not match.", true);
+        return;
+      }
+      btn.disabled = true;
+      btn.textContent = "Encrypting vault…";
+      try {
+        const changed = await changeVaultPassword(vault, current.value, next.value);
+        if (state.vault !== vault) return;
+        saveVault(changed);
+        state.vault = changed;
+        setFeedback("Password changed.");
+      } catch (err) {
+        setFeedback(err instanceof Error ? err.message : "Password change failed", true);
+      }
+    },
+  });
+  card.appendChild(btn);
+  return card;
+}
+
+function completePayRequest(
+  req: ParsedNanoPaymentRequest,
+  sent: { hash: string; amountRaw: string; block?: SendResult["block"] }
+): void {
+  state.payCompleteHash = sent.hash;
+  state.payUnknown = null;
+  state.payError = null;
+  try {
+    window.history.replaceState({}, "", "/");
+  } catch {
+    // ignore history errors
+  }
+  notifyOpener({ type: "webnano-pay-result", reqId: req.reqId, ok: true, ...sent }, req.origin);
+}
+
+/** Tells the requesting page that no payment is confirmed, or that it cannot be known. */
+function notifyUnpaid(req: ParsedNanoPaymentRequest, error: string): void {
+  const unknown = state.payUnknown !== null || state.busySending;
+  notifyOpener(
+    {
+      type: "webnano-pay-result",
+      reqId: req.reqId,
+      ok: false,
+      ...(unknown
+        ? {
+            error: "The payment may have been made. Check it before paying again.",
+            code: "BROADCAST_AMBIGUOUS",
+            ...(state.payUnknown ? { hash: state.payUnknown.hash } : {}),
+          }
+        : { error }),
+    },
+    req.origin
+  );
+}
+
+function leavePayRequest(req: ParsedNanoPaymentRequest): void {
+  notifyUnpaid(req, "Payment rejected by user");
+  if (window.opener) {
+    window.close();
+    return;
+  }
+  state.payRequest = null;
+  state.payUnknown = null;
+  state.payError = null;
+  window.history.replaceState({}, "", "/");
+  render();
 }
 
 function buildPayRequestCard(): HTMLElement {
@@ -1062,6 +1300,37 @@ function buildPayRequestCard(): HTMLElement {
     card.appendChild(el("div", { className: "feedback err", text: state.payError }));
   }
 
+  if (state.payUnknown) {
+    const checkBtn = el("button", {
+      className: "green full",
+      type: "button",
+      text: "Check Payment Again",
+      onClick: async () => {
+        const send = state.payUnknown;
+        if (!send) return;
+        checkBtn.disabled = true;
+        const status = await checkUnsettled(send);
+        if (status === "sent") {
+          completePayRequest(req, { hash: send.hash, amountRaw: send.amountRaw });
+        } else if (status === "dropped") {
+          state.payUnknown = null;
+          state.payError = "The payment was not made. You can pay now.";
+        }
+        render();
+      },
+    });
+    card.appendChild(checkBtn);
+    card.appendChild(
+      el("button", {
+        className: "secondary full",
+        type: "button",
+        text: window.opener ? "Close Window" : "Back to Wallet",
+        onClick: () => leavePayRequest(req),
+      })
+    );
+    return card;
+  }
+
   if (!state.vault) {
     card.appendChild(
       el("p", {
@@ -1083,22 +1352,7 @@ function buildPayRequestCard(): HTMLElement {
     type: "button",
     text: "Reject",
     onClick: () => {
-      notifyOpener(
-        {
-          type: "webnano-pay-result",
-          reqId: req.reqId,
-          ok: false,
-          error: "Payment rejected by user",
-        },
-        req.origin
-      );
-      if (window.opener) {
-        window.close();
-      } else {
-        state.payRequest = null;
-        window.history.replaceState({}, "", "/");
-        render();
-      }
+      if (!state.busySending) leavePayRequest(req);
     },
   });
 
@@ -1112,38 +1366,27 @@ function buildPayRequestCard(): HTMLElement {
         : "Confirm & Pay",
     onClick: async () => {
       if (state.busySending || state.busyReceiving) return;
-      if (!state.unlockedAccount || !req.amountRaw) return;
+      const account = activeAccount();
+      if (!account || !req.amountRaw) return;
       bumpAutoLock();
       state.busySending = true;
       state.payError = null;
       render();
       try {
-        const svc = createWalletService();
-        const sent = await svc.send(state.unlockedAccount, {
-          to: req.to,
-          amountRaw: BigInt(req.amountRaw),
-        });
-        state.payCompleteHash = sent.hash;
-        try {
-          window.history.replaceState({}, "", "/");
-        } catch {
-          // ignore history errors
-        }
-        notifyOpener(
-          {
-            type: "webnano-pay-result",
-            reqId: req.reqId,
-            ok: true,
-            hash: sent.hash,
-            block: sent.block,
-            amountRaw: sent.amountRaw,
-          },
-          req.origin
-        );
+        const amountRaw = BigInt(req.amountRaw);
+        const cleared = await clearedToPay(account.address, req.to, amountRaw);
+        if (cleared === false) return;
+        const { hash, block } =
+          cleared === true
+            ? await sendRecorded(account, req.to, amountRaw)
+            : { hash: cleared, block: undefined };
+        completePayRequest(req, { hash, amountRaw: req.amountRaw, ...(block ? { block } : {}) });
         void refreshWallet(false);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : "Payment failed";
-        state.payError = msg;
+        state.payError = err instanceof Error ? err.message : "Payment failed";
+        if (err instanceof WebNanoError && err.code === "BROADCAST_AMBIGUOUS") {
+          state.payUnknown = unsettledSends.list().find((s) => s.hash === err.hash) ?? null;
+        }
       } finally {
         state.busySending = false;
         render();
@@ -1260,6 +1503,27 @@ function buildWalletTab(): HTMLElement {
   );
   card.appendChild(quick);
   wrap.appendChild(card);
+
+  const unknown = unknownSends(state.vault?.address ?? "");
+  if (unknown.length > 0) {
+    const warn = el("div", { className: "card warn" });
+    warn.appendChild(el("h3", { text: "Unconfirmed Payments" }));
+    for (const send of unknown) {
+      warn.appendChild(
+        el("p", {
+          className: "muted mono",
+          text: `${rawToXno(send.amountRaw)} XNO to ${send.to.slice(0, 12)}…${send.to.slice(-5)}, block ${send.hash.slice(0, 16)}…`,
+        })
+      );
+    }
+    warn.appendChild(
+      el("p", {
+        className: "dim",
+        text: "These may have been paid. Tap Refresh to check again before you repeat one.",
+      })
+    );
+    wrap.appendChild(warn);
+  }
 
   // Recent History
   const histCard = el("div", { className: "card" });
@@ -1459,7 +1723,8 @@ function buildSendTab(): HTMLElement {
   form.onsubmit = async (e) => {
     e.preventDefault();
     if (state.busySending || state.busyReceiving) return;
-    if (!state.unlockedAccount) return;
+    const account = activeAccount();
+    if (!account) return;
     bumpAutoLock();
     const to = state.sendTo.trim();
     if (!isValidNanoAddress(to)) {
@@ -1475,12 +1740,19 @@ function buildSendTab(): HTMLElement {
     state.feedback = { text: "Generating local PoW & broadcasting send block…", isError: false };
     render();
     try {
-      const svc = createWalletService();
-      const sent = await svc.send(state.unlockedAccount, { to, amountRaw: raw });
+      const cleared = await clearedToPay(account.address, to, raw);
+      if (cleared === false) {
+        state.feedback = null;
+        return;
+      }
+      const hash = cleared === true ? (await sendRecorded(account, to, raw)).hash : cleared;
       state.sendAmount = "";
       state.sendMemo = "";
       state.feedback = {
-        text: `Sent ${rawToXno(sent.amountRaw)} XNO! Hash: ${sent.hash}`,
+        text:
+          cleared === true
+            ? `Sent ${rawToXno(raw)} XNO! Hash: ${hash}`
+            : `Your earlier payment of ${rawToXno(raw)} XNO went through, so nothing was sent again. Hash: ${hash}`,
         isError: false,
       };
       await refreshWallet(false);
@@ -1703,33 +1975,16 @@ function buildSettingsTab(): HTMLElement {
   }
   wrap.appendChild(backupCard);
 
-  // Danger zone
-  const danger = el("div", { className: "card" });
-  danger.appendChild(el("h3", { text: "Reset Local Vault" }));
-  danger.appendChild(
-    el("p", {
-      className: "dim",
-      text: "Removes the encrypted vault from this browser only. Make sure you backed up your recovery phrase first.",
-    })
-  );
-  danger.appendChild(
-    el("button", {
-      className: "danger full",
-      type: "button",
-      text: "Delete Vault From This Device",
-      onClick: () => {
-        if (!window.confirm("Delete your encrypted WebNano vault from this device?")) {
-          return;
-        }
-        saveVault(null);
-        state.vault = null;
-        state.balance = null;
-        state.history = [];
-        lockWallet("Vault removed.");
-      },
-    })
-  );
-  wrap.appendChild(danger);
+  if (state.storagePersisted === false && !isNativeApp) {
+    wrap.appendChild(
+      el("p", {
+        className: "dim",
+        text: "This browser may delete the wallet when storage runs low or after long disuse. Keep your recovery phrase, and install the app to lower that risk.",
+      })
+    );
+  }
+  wrap.appendChild(buildPasswordCard());
+  wrap.appendChild(buildResetCard());
 
   return wrap;
 }
@@ -1854,17 +2109,21 @@ function render(): void {
 window.addEventListener("pagehide", (evt) => {
   stopScanner();
   if (!evt.persisted && state.payRequest && !state.payCompleteHash) {
-    notifyOpener(
-      {
-        type: "webnano-pay-result",
-        reqId: state.payRequest.reqId,
-        ok: false,
-        error: "Payment window closed",
-      },
-      state.payRequest.origin
-    );
+    notifyUnpaid(state.payRequest, "Payment window closed");
   }
 });
+
+// Timers stand still while the app is in the background: check the auto-lock deadline on return, and
+// before a touch or key press can reach a wallet that should be locked.
+const enforceAutoLock = () => {
+  autoLock.check();
+};
+document.addEventListener("visibilitychange", enforceAutoLock);
+window.addEventListener("pageshow", enforceAutoLock);
+window.addEventListener("focus", enforceAutoLock);
+for (const type of ["pointerdown", "keydown"]) {
+  document.addEventListener(type, enforceAutoLock, { capture: true });
+}
 
 // 1-tap PWA install prompt (Android Chrome / Desktop Edge & Chrome)
 if (!isNativeApp) {
@@ -1883,6 +2142,7 @@ if (!isNativeApp) {
 
 // Native Android/iOS nano: & xrb: deep-link handling via Capacitor App plugin
 if (isNativeApp) {
+  void CapApp.addListener("resume", enforceAutoLock);
   void CapApp.getLaunchUrl()
     .then((launch) => {
       if (launch?.url) handleDeepLinkUrl(launch.url);
