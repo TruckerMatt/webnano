@@ -84,6 +84,7 @@ if (window.nano?.isWebNano) {
 | `USER_REJECTED` | The user declined. Nothing was sent. |
 | `BROADCAST_FAILED` | Every node rejected the block. Nothing was sent. |
 | `BROADCAST_AMBIGUOUS` | **The payment may have been made.** Do not ask for it again; look up `hash` first. |
+| `TIMEOUT`, `EXTENSION_ERROR` | No answer from the wallet within 5 minutes, or the connection to it broke. The payment may have been made, or may still be approved. |
 | `RPC_INTEGRITY_ERROR` | The node's data could not be verified. Nothing was signed. |
 
 ### Integration With Nano402

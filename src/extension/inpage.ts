@@ -42,7 +42,7 @@
           id?: string;
           ok?: boolean;
           result?: unknown;
-          error?: { code?: string; message?: string };
+          error?: { code?: string; message?: string; hash?: string };
         }
       | null;
 
@@ -65,8 +65,9 @@
     } else {
       const err = new Error(
         data.error?.message ?? "WebNano request failed"
-      ) as Error & { code?: string };
+      ) as Error & { code?: string; hash?: string };
       err.code = data.error?.code ?? "WEBNANO_ERROR";
+      if (data.error?.hash) err.hash = data.error.hash;
       entry.reject(err);
     }
   });
@@ -77,7 +78,11 @@
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         pending.delete(id);
-        const err = new Error("WebNano request timed out") as Error & {
+        const err = new Error(
+          method === "send"
+            ? "WebNano request timed out. The payment may still be made: do not repeat it unchecked."
+            : "WebNano request timed out"
+        ) as Error & {
           code?: string;
         };
         err.code = "TIMEOUT";

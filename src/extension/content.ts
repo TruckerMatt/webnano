@@ -58,7 +58,7 @@ if (window.location.origin !== "null") {
       (response?: {
         ok?: boolean;
         result?: unknown;
-        error?: { code?: string; message?: string };
+        error?: { code?: string; message?: string; hash?: string };
       }) => {
         const runtimeErr = chrome.runtime.lastError;
         if (runtimeErr) {
@@ -70,7 +70,11 @@ if (window.location.origin !== "null") {
               ok: false,
               error: {
                 code: "EXTENSION_ERROR",
-                message: runtimeErr.message ?? "Extension messaging failed",
+                message:
+                  (runtimeErr.message ?? "Extension messaging failed") +
+                  (data.method === "send"
+                    ? " The payment may still be made: do not repeat it unchecked."
+                    : ""),
               },
             },
             window.location.origin
