@@ -113,7 +113,7 @@ function createManifest(target) {
   const base = {
     manifest_version: 3,
     name: "WebNano",
-    version: "0.1.1",
+    version: "0.2.0",
     description:
       "Lightweight pocket-change Nano (XNO) spending wallet injecting window.nano for 1-click desktop micro-payments.",
     icons: {

@@ -6,7 +6,7 @@ Pairs directly with **[Nano402](https://github.com/TruckerMatt/nano402)** (HTTP 
 
 **Live Web / Mobile Wallet (PWA):** https://webnano-wallet.betatestermatt.workers.dev (full 30-decimal `raw` precision, client-side WebGPU/WebGL/WASM PoW, camera QR scanner, auto-receive, and 1-tap x402 payment requests)
 
-**Live Demo:** https://nano402-edge.betatestermatt.workers.dev · **Prebuilt Downloads:** [WebNano v0.1.1 (Android APK, Chrome & Firefox ZIPs)](https://github.com/TruckerMatt/webnano/releases/tag/v0.1.1)
+**Live Demo:** https://nano402-edge.betatestermatt.workers.dev · **Prebuilt Downloads:** [WebNano v0.2.0 (Android APK, Chrome & Firefox ZIPs)](https://github.com/TruckerMatt/webnano/releases/tag/v0.2.0)
 
 > **Android users of v0.1.1: back up your recovery phrase before you switch.** The v0.1.1 APK was signed with a debug key, so Android cannot update it to a release-signed version. You have to uninstall it first, and that deletes the wallet on the phone. In the app, open **Settings → Reveal Secret Backup**, write the phrase down, uninstall, install the new APK, and import the phrase.
 

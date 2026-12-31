@@ -10,7 +10,7 @@ export const DEFAULT_REPRESENTATIVE =
 export const DEFAULT_AUTO_LOCK_MINUTES = 15;
 export const POCKET_CHANGE_WARNING_XNO = "10";
 export const PROVIDER_CHANNEL = "webnano-provider-v1";
-export const WEBNANO_VERSION = "0.1.1";
+export const WEBNANO_VERSION = "0.2.0";
 
 export type ProviderMethod = "enable" | "isEnabled" | "getAccount" | "send";
 
