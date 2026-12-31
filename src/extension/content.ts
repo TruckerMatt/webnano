@@ -2,6 +2,8 @@
 // Security: Never forwards any page-supplied origin; the background validates `sender.origin` / `sender.frameId`.
 
 const CHANNEL = "webnano-provider-v1";
+/** A little less than the time after which the page gives up. */
+const OUTCOME_CHECK_MS = 5 * 60 * 1000 - 5000;
 const ALLOWED_METHODS = new Set(["enable", "isEnabled", "getAccount", "send"]);
 
 if (window.location.origin !== "null") {
@@ -48,32 +50,57 @@ if (window.location.origin !== "null") {
     }
 
     const requestId = data.id;
+    // Our own id: the page could use one twice. (randomUUID does not exist on http:// pages.)
+    const sendId = Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) =>
+      n.toString(16)
+    ).join("-");
+    const reply = (error: { code?: string; message?: string; hash?: string }) =>
+      window.postMessage(
+        { channel: CHANNEL, direction: "from-extension", id: requestId, ok: false, error },
+        window.location.origin
+      );
+    /** Without an answer, the page should at least learn which block may have paid. */
+    const checkOutcome = (otherwise?: () => void) => {
+      try {
+        chrome.runtime.sendMessage(
+          { type: "WEBNANO_SEND_OUTCOME", requestId: sendId },
+          (found?: { code: string; message: string; hash?: string } | null) => {
+            if (!chrome.runtime.lastError && found) reply(found);
+            else otherwise?.();
+          }
+        );
+      } catch {
+        otherwise?.();
+      }
+    };
+    const timer =
+      data.method === "send" ? setTimeout(() => checkOutcome(), OUTCOME_CHECK_MS) : undefined;
 
     chrome.runtime.sendMessage(
       {
         type: "WEBNANO_PROVIDER_REQUEST",
         method: data.method,
         params: data.params,
+        requestId: sendId,
       },
       (response?: {
         ok?: boolean;
         result?: unknown;
-        error?: { code?: string; message?: string };
+        error?: { code?: string; message?: string; hash?: string };
       }) => {
         const runtimeErr = chrome.runtime.lastError;
+        clearTimeout(timer);
         if (runtimeErr) {
-          window.postMessage(
-            {
-              channel: CHANNEL,
-              direction: "from-extension",
-              id: requestId,
-              ok: false,
-              error: {
-                code: "EXTENSION_ERROR",
-                message: runtimeErr.message ?? "Extension messaging failed",
-              },
-            },
-            window.location.origin
+          const message = runtimeErr.message ?? "Extension messaging failed";
+          if (data.method !== "send") {
+            reply({ code: "EXTENSION_ERROR", message });
+            return;
+          }
+          checkOutcome(() =>
+            reply({
+              code: "EXTENSION_ERROR",
+              message: `${message} The payment may still be made: do not repeat it unchecked.`,
+            })
           );
           return;
         }

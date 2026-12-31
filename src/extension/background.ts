@@ -141,6 +141,9 @@ const chromeStorage: StorageAdapter = {
   ) {
     await chrome.storage.local.set({ [key]: value });
   },
+  async removeLocal(keys: Array<keyof LocalStoreData>) {
+    await chrome.storage.local.remove(keys);
+  },
   async getSession<K extends keyof SessionStoreData>(key: K) {
     if (chrome.storage.session) {
       const res = await chrome.storage.session.get(key);
@@ -236,6 +239,17 @@ function serializeError(err: unknown): { code: string; message: string } {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message !== "object") return false;
 
+  // The content script asks this when a payment request got no answer.
+  if (message.type === "WEBNANO_SEND_OUTCOME") {
+    const origin = validateProviderSender(sender, chrome.runtime.id);
+    if (!origin) return false;
+    void controller
+      .findSendOutcome(origin, message.requestId)
+      .then((found) => sendResponse(found?.toJSON() ?? null))
+      .catch(() => sendResponse(null));
+    return true;
+  }
+
   // Website-facing requests from top-level frame content script ONLY
   if (message.type === "WEBNANO_PROVIDER_REQUEST") {
     const origin = validateProviderSender(sender, chrome.runtime.id);
@@ -251,7 +265,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     void controller
-      .handleProviderRequest(origin, String(message.method), message.params)
+      .handleProviderRequest(
+        origin,
+        String(message.method),
+        message.params,
+        typeof message.requestId === "string" ? message.requestId.slice(0, 64) : undefined
+      )
       .then((result) => sendResponse({ ok: true, result }))
       .catch((err) => sendResponse({ ok: false, error: serializeError(err) }));
     return true;
@@ -293,12 +312,29 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           return { ok: true };
         case "exportMnemonic":
           return controller.exportMnemonic(String(payload.password ?? ""));
+        case "changePassword":
+          await controller.changePassword(
+            String(payload.currentPassword ?? ""),
+            String(payload.newPassword ?? "")
+          );
+          return { ok: true };
+        case "resetWallet":
+          await controller.resetWallet(String(payload.confirmation ?? ""));
+          return { ok: true };
         case "refreshBalance":
           return controller.refreshBalance();
         case "receivePending":
           return controller.receivePending();
         case "manualSend":
-          return controller.manualSend(payload as unknown as SendParams);
+          return controller.manualSend(
+            payload as unknown as SendParams,
+            Array.isArray(payload.warned) ? payload.warned.map(String) : []
+          );
+        case "acknowledgeSends":
+          await controller.acknowledgeSends(
+            Array.isArray(payload.ids) ? payload.ids.map(String) : []
+          );
+          return { ok: true };
         case "updateOriginPermission":
           return controller.updateOriginPermission(String(payload.origin ?? ""), {
             autoApproveMaxRaw: String(payload.autoApproveMaxRaw ?? "0"),

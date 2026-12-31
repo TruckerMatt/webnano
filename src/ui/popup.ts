@@ -1,4 +1,5 @@
 import { renderSVG } from "uqr";
+import { isAutoApproveOrigin } from "../core/permissions";
 import {
   POCKET_CHANGE_WARNING_XNO,
   type BalanceInfo,
@@ -10,13 +11,14 @@ function sendUi<T>(action: string, payload?: Record<string, unknown>): Promise<T
   return new Promise((resolve, reject) => {
     chrome.runtime.sendMessage(
       { type: "WEBNANO_UI_REQUEST", action, payload },
-      (res?: { ok?: boolean; result?: T; error?: { message?: string } }) => {
+      (res?: { ok?: boolean; result?: T; error?: { message?: string; code?: string; hash?: string } }) => {
         if (chrome.runtime.lastError) {
           reject(new Error(chrome.runtime.lastError.message));
           return;
         }
         if (!res?.ok) {
-          reject(new Error(res?.error?.message ?? "Request failed"));
+          const { message = "Request failed", code, hash } = res?.error ?? {};
+          reject(Object.assign(new Error(message), { code, hash }));
           return;
         }
         resolve(res.result as T);
@@ -169,6 +171,81 @@ function renderOnboarding() {
   root.appendChild(card);
 }
 
+/** Deleting the vault, for the settings tab and for users who cannot unlock any more. */
+function buildResetCard(): HTMLElement {
+  const card = el("div", { className: "card" });
+  card.appendChild(el("h3", { text: "Delete Wallet From This Browser" }));
+  card.appendChild(
+    el("div", {
+      className: "warn-banner",
+      text: "Without your recovery phrase or seed the funds are lost for good. Nobody can restore them. Your password does not help after deletion.",
+    })
+  );
+  card.appendChild(
+    el("label", { text: "I have my recovery phrase. Type DELETE to confirm" })
+  );
+  const confirmInput = el("input");
+  confirmInput.autocomplete = "off";
+  card.appendChild(confirmInput);
+  const btn = el("button", { text: "Delete Wallet", className: "danger full" });
+  btn.style.marginTop = "8px";
+  btn.disabled = true;
+  confirmInput.oninput = () => {
+    btn.disabled = confirmInput.value !== "DELETE";
+  };
+  btn.onclick = async () => {
+    btn.disabled = true;
+    try {
+      await sendUi("resetWallet", { confirmation: confirmInput.value });
+      lastMnemonicBackup = null;
+      activeTab = "home";
+      setFeedback("");
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : "Delete failed", true);
+    }
+    await loadAndRender();
+  };
+  card.appendChild(btn);
+  return card;
+}
+
+function buildPasswordCard(): HTMLElement {
+  const card = el("div", { className: "card" });
+  card.appendChild(el("h3", { text: "Change Password" }));
+  const inputs = ["Current Password", "New Password (min 8 chars)", "Confirm New Password"].map(
+    (label, i) => {
+      card.appendChild(el("label", { text: label }));
+      const input = el("input");
+      input.type = "password";
+      input.autocomplete = i === 0 ? "current-password" : "new-password";
+      card.appendChild(input);
+      return input;
+    }
+  );
+  const status = el("p", { className: "error-msg" });
+  const btn = el("button", { text: "Change Password", className: "secondary full" });
+  btn.style.marginTop = "8px";
+  btn.onclick = async () => {
+    const [current, next, again] = inputs.map((i) => i.value);
+    if (next !== again) {
+      status.textContent = "New passwords do not match.";
+      return;
+    }
+    btn.disabled = true;
+    try {
+      await sendUi("changePassword", { currentPassword: current, newPassword: next });
+      setFeedback("Password changed.");
+      await loadAndRender();
+    } catch (err) {
+      status.textContent = err instanceof Error ? err.message : "Password change failed";
+      btn.disabled = false;
+    }
+  };
+  card.appendChild(btn);
+  card.appendChild(status);
+  return card;
+}
+
 function renderUnlock(state: PublicWalletState) {
   lockBtn.style.display = "none";
   clear(root);
@@ -209,6 +286,10 @@ function renderUnlock(state: PublicWalletState) {
   card.appendChild(form);
   card.appendChild(errEl);
   root.appendChild(card);
+
+  const forgot = el("button", { text: "Forgot password?", className: "secondary full" });
+  forgot.onclick = () => forgot.replaceWith(buildResetCard());
+  root.appendChild(forgot);
 }
 
 function renderBackupBanner() {
@@ -369,6 +450,65 @@ function renderHomeTab(state: PublicWalletState) {
   card.appendChild(row);
   root.appendChild(card);
 
+  // Payments To Check
+  const open = state.activity.filter((e) => (e.unsettled || e.late) && !e.acknowledged);
+  if (open.length > 0) {
+    const gotIt = (text: string, ids: string[]) => {
+      const button = el("button", { text, className: "secondary sm" });
+      button.onclick = async () => {
+        button.disabled = true;
+        try {
+          await sendUi("acknowledgeSends", { ids });
+        } catch (err) {
+          setFeedback(err instanceof Error ? err.message : "Could not be saved", true);
+        }
+        await loadAndRender();
+      };
+      return button;
+    };
+    const checkCard = el("div", { className: "card" });
+    checkCard.appendChild(el("h3", { text: "Payments To Check" }));
+    checkCard.appendChild(
+      el("p", {
+        className: "muted",
+        text: "Refresh to check again. Got It only stops the warning before you pay the same again: it does not cancel a payment, and one that is not confirmed can still go through later.",
+      })
+    );
+    const list = el("div");
+    list.style.maxHeight = "220px";
+    list.style.overflowY = "auto";
+    for (const item of open) {
+      const div = el("div", { className: "list-item" });
+      const top = el("div", { className: "space-between" });
+      top.appendChild(el("span", { text: `${formatXnoDisplay(item.amountRaw)} XNO` }));
+      top.appendChild(gotIt("Got It", [item.id]));
+      div.appendChild(top);
+      div.appendChild(
+        el("div", {
+          className: "muted",
+          text: item.late
+            ? "Went through after all"
+            : item.rejected
+              ? "Rejected, but can still go through"
+              : "Unconfirmed, may have been paid",
+        })
+      );
+      div.appendChild(
+        el("div", {
+          className: "muted mono",
+          text: `${item.origin ? `${item.origin} · ` : ""}${item.hash.slice(0, 16)}…`,
+          title: `To ${item.counterparty ?? "?"}\nBlock ${item.hash}`,
+        })
+      );
+      list.appendChild(div);
+    }
+    checkCard.appendChild(list);
+    if (open.length > 1) {
+      checkCard.appendChild(gotIt(`Got It For All ${open.length}`, open.map((e) => e.id)));
+    }
+    root.appendChild(checkCard);
+  }
+
   // Recent Activity
   const actCard = el("div", { className: "card" });
   actCard.appendChild(el("h3", { text: "Recent Activity" }));
@@ -379,11 +519,29 @@ function renderHomeTab(state: PublicWalletState) {
       const div = el("div", { className: "list-item" });
       const top = el("div", { className: "space-between" });
       const left = el("span", {
-        text: `${item.type === "receive" ? "Received" : "Sent"} ${formatXnoDisplay(item.amountRaw)} XNO`,
+        text: `${item.type === "receive" ? "Received" : item.rejected ? "Rejected" : "Sent"} ${formatXnoDisplay(item.amountRaw)} XNO`,
       });
       left.style.fontWeight = "600";
       top.appendChild(left);
-      if (item.autoApproved) {
+      if (item.unsettled) {
+        top.appendChild(
+          el("span", {
+            className: "badge",
+            text: item.rejected ? "MAY STILL GO THROUGH" : "UNCONFIRMED",
+            title: item.rejected
+              ? `The network said no, but a node that kept this payment can still publish it.\n${item.hash}`
+              : `This payment may have been made. Refresh to check again.\n${item.hash}`,
+          })
+        );
+      } else if (item.late) {
+        top.appendChild(
+          el("span", {
+            className: "badge",
+            text: "WENT THROUGH LATE",
+            title: `This payment was made, although the wallet first said otherwise.\n${item.hash}`,
+          })
+        );
+      } else if (item.autoApproved) {
         top.appendChild(el("span", { className: "badge auto", text: "AUTO" }));
       } else if (item.origin) {
         top.appendChild(el("span", { className: "badge", text: "SITE" }));
@@ -426,13 +584,23 @@ function renderSendTab() {
   const btn = el("button", { text: "Send XNO", className: "success full" });
   btn.type = "submit";
   btn.style.marginTop = "12px";
+  const warning = el("p", { className: "muted" });
+  form.appendChild(warning);
   form.appendChild(btn);
+
+  // Sends the user was warned about, for the payment that the warning was about.
+  let warned: string[] = [];
+  toInput.oninput = amtInput.oninput = () => {
+    warned = [];
+    btn.textContent = "Send XNO";
+  };
 
   form.onsubmit = async (e) => {
     e.preventDefault();
     btn.disabled = true;
     try {
       const res = await sendUi<{ hash: string }>("manualSend", {
+        warned,
         to: toInput.value.trim(),
         amountXno: amtInput.value.trim(),
         memo: memoInput.value.trim() || undefined,
@@ -440,10 +608,18 @@ function renderSendTab() {
       setFeedback(`Sent! Hash: ${res.hash.slice(0, 16)}…`);
       activeTab = "home";
     } catch (err) {
+      const { code, hash, message } = err as { code?: string; hash?: string; message?: string };
+      if (code === "UNSETTLED_PAYMENT" && hash) {
+        // Keep the form, so that paying anyway is one deliberate click.
+        warned.push(hash);
+        warning.textContent = message ?? "";
+        btn.textContent = "Pay Again Anyway";
+        btn.disabled = false;
+        return;
+      }
       setFeedback(err instanceof Error ? err.message : "Send failed", true);
-    } finally {
-      await loadAndRender();
     }
+    await loadAndRender();
   };
 
   card.appendChild(form);
@@ -520,7 +696,16 @@ function renderSitesTab(state: PublicWalletState) {
       grid.appendChild(perTxWrap);
       grid.appendChild(dailyWrap);
       grid.appendChild(saveBtn);
-      item.appendChild(grid);
+      if (isAutoApproveOrigin(perm.origin)) {
+        item.appendChild(grid);
+      } else {
+        item.appendChild(
+          el("p", {
+            className: "muted",
+            text: "Always asks: auto-approve needs an https:// site.",
+          })
+        );
+      }
       card.appendChild(item);
     }
   }
@@ -536,7 +721,7 @@ function renderSettingsTab(state: PublicWalletState) {
   rpcInput.value = state.settings.rpcUrl;
   card.appendChild(rpcInput);
 
-  card.appendChild(el("label", { text: "Default Representative" }));
+  card.appendChild(el("label", { text: "Representative for a new account (an opened account keeps its own)" }));
   const repInput = el("input");
   repInput.value = state.settings.defaultRepresentative;
   card.appendChild(repInput);
@@ -640,6 +825,8 @@ function renderSettingsTab(state: PublicWalletState) {
   backupCard.appendChild(revealBtn);
   backupCard.appendChild(revealOut);
   root.appendChild(backupCard);
+  root.appendChild(buildPasswordCard());
+  root.appendChild(buildResetCard());
 }
 
 function renderDashboard(state: PublicWalletState) {

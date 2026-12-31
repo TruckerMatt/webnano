@@ -1,3 +1,5 @@
+import { DEFINITIVE_REJECTION_RE } from "./src/core/broadcast";
+
 export interface Env {
   NANO_RPC_URL?: string;
   ASSETS: {
@@ -7,16 +9,57 @@ export interface Env {
 
 const DEFAULT_RPC_URLS =
   "https://rainstorm.city/api,https://app.natrium.io/api,https://rpc.nano.to";
-const ALLOWED_ACTIONS = new Set([
-  "account_info",
-  "account_history",
-  "receivable",
-  "block_info",
-  "process",
+/** Actions the wallet needs, with the only fields that are passed on. */
+const ALLOWED_ACTIONS = new Map([
+  ["account_info", ["account", "representative"]],
+  ["account_history", ["account", "count"]],
+  ["receivable", ["account", "count", "source"]],
+  ["block_info", ["hash", "json_block"]],
+  ["process", ["block", "json_block", "subtype"]],
 ]);
 const MAX_RPC_BODY_BYTES = 32 * 1024;
 const MAX_LIST_COUNT = 50;
 const RPC_TIMEOUT_MS = 10_000;
+const RPC_RATE_LIMIT_PER_MIN = 120;
+const MAX_RATE_BUCKETS = 4096;
+const rpcRateBuckets = new Map<string, { tokens: number; lastRefillMs: number }>();
+
+/** One IPv6 customer usually has a whole /64, so that counts as one client. */
+function rateKey(ip: string): string {
+  if (!ip.includes(":")) return ip;
+  const [head, tail] = ip.split("::");
+  const groups = head ? head.split(":") : [];
+  if (tail !== undefined) {
+    const rest = tail ? tail.split(":").length : 0;
+    while (groups.length + rest < 8) groups.push("0");
+  }
+  return groups.slice(0, 4).join(":");
+}
+
+/**
+ * Best effort: the counts live in one Worker instance and are gone when it restarts. A Cloudflare
+ * rate limiting rule on /rpc is the real limit (see README).
+ */
+function allowRpcRate(ip: string): boolean {
+  const now = Date.now();
+  let bucket = rpcRateBuckets.get(ip);
+  if (bucket) {
+    rpcRateBuckets.delete(ip);
+    const elapsedMin = Math.max(0, (now - bucket.lastRefillMs) / 60_000);
+    bucket.lastRefillMs = now;
+    bucket.tokens = Math.min(RPC_RATE_LIMIT_PER_MIN, bucket.tokens + elapsedMin * RPC_RATE_LIMIT_PER_MIN);
+  } else {
+    if (rpcRateBuckets.size >= MAX_RATE_BUCKETS) {
+      const oldest = rpcRateBuckets.keys().next().value;
+      if (oldest !== undefined) rpcRateBuckets.delete(oldest);
+    }
+    bucket = { tokens: RPC_RATE_LIMIT_PER_MIN, lastRefillMs: now };
+  }
+  rpcRateBuckets.set(ip, bucket);
+  if (bucket.tokens < 1) return false;
+  bucket.tokens -= 1;
+  return true;
+}
 const RETRIABLE_RPC_ERROR_RE =
   /rate.?limit|too many|disabled|not allowed|not supported|unavailable|timeout|timed out|overloaded|connection error|fetcherror/i;
 
@@ -26,7 +69,7 @@ const SECURITY_HEADERS: Record<string, string> = {
   "X-Frame-Options": "DENY",
   "Permissions-Policy": "camera=(self)",
   "Content-Security-Policy":
-    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'",
+    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https: http://localhost:* http://127.0.0.1:*; worker-src 'self' blob:; object-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'self'",
 };
 
 function withSecurityHeaders(res: Response): Response {
@@ -55,10 +98,11 @@ async function handleRpcProxy(request: Request, env: Env): Promise<Response> {
     );
   }
 
-  // Enforce same-origin browser calls and JSON Content-Type (blocks cross-origin abuse / CSRF-like POSTs)
+  // Browsers send Origin with every POST, also same-origin ones. Other clients can forge it, which
+  // is what the rate limit is for.
   const reqUrl = new URL(request.url);
   const originHeader = request.headers.get("Origin");
-  if (originHeader && originHeader !== reqUrl.origin) {
+  if (originHeader !== reqUrl.origin) {
     return Response.json(
       { error: "Cross-origin RPC requests are not allowed" },
       { status: 403, headers: { "Cache-Control": "no-store" } }
@@ -127,19 +171,26 @@ async function handleRpcProxy(request: Request, env: Env): Promise<Response> {
 
   const bodyObj = parsed as Record<string, unknown>;
   const action = bodyObj.action;
-  if (typeof action !== "string" || !ALLOWED_ACTIONS.has(action)) {
+  const fields = typeof action === "string" ? ALLOWED_ACTIONS.get(action) : undefined;
+  if (typeof action !== "string" || !fields) {
     return Response.json(
       { error: "RPC action not allowed" },
       { status: 403, headers: { "Cache-Control": "no-store" } }
     );
   }
 
+  const clientIp = request.headers.get("CF-Connecting-IP") ?? "unknown";
+  if (!allowRpcRate(rateKey(clientIp))) {
+    return Response.json(
+      { error: "Too many RPC requests" },
+      { status: 429, headers: { "Cache-Control": "no-store", "Retry-After": "60" } }
+    );
+  }
+
   // Bound list query sizes to prevent upstream amplification (default to MAX_LIST_COUNT when omitted)
-  let forwardBody = rawBody;
   if (action === "account_history" || action === "receivable") {
     if (bodyObj.count === undefined) {
       bodyObj.count = String(MAX_LIST_COUNT);
-      forwardBody = JSON.stringify(bodyObj);
     } else {
       const countStr = String(bodyObj.count);
       if (!/^\d+$/.test(countStr)) {
@@ -155,13 +206,31 @@ async function handleRpcProxy(request: Request, env: Env): Promise<Response> {
           { status: 400, headers: { "Cache-Control": "no-store" } }
         );
       }
+      bodyObj.count = String(countNum);
     }
   }
+  // Never forward the client's own text: a node may read duplicate keys differently than we do.
+  const forwardBody = JSON.stringify(
+    Object.fromEntries(
+      ["action", ...fields].filter((k) => bodyObj[k] !== undefined).map((k) => [k, bodyObj[k]])
+    )
+  );
+  /**
+   * Set once a node may have published the block without saying so. The client then must not take a
+   * later node's rejection for the outcome.
+   */
+  let uncertain = false;
 
   const rpcUrls = (env.NANO_RPC_URL || DEFAULT_RPC_URLS)
     .split(",")
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
+
+  const failed = (error: string, status: number) =>
+    Response.json(action === "process" ? { error, uncertain: true } : { error }, {
+      status,
+      headers: { "Cache-Control": "no-store" },
+    });
 
   let lastStatus = 502;
   let lastError = "All upstream Nano RPC endpoints failed";
@@ -190,6 +259,7 @@ async function handleRpcProxy(request: Request, env: Env): Promise<Response> {
       ) {
         lastStatus = upstream.status;
         lastError = `Upstream RPC returned HTTP ${upstream.status}`;
+        uncertain = true;
         continue;
       }
 
@@ -198,25 +268,29 @@ async function handleRpcProxy(request: Request, env: Env): Promise<Response> {
         check = JSON.parse(text);
         if (!check || typeof check !== "object" || Array.isArray(check)) {
           lastError = "Upstream RPC returned non-object JSON";
+          uncertain = true;
           if (hasFallback) continue;
-          return Response.json(
-            { error: lastError },
-            { status: 502, headers: { "Cache-Control": "no-store" } }
-          );
+          return failed(lastError, 502);
         }
       } catch {
         lastError = "Upstream RPC returned invalid JSON";
+        uncertain = true;
         if (hasFallback) continue;
-        return Response.json(
-          { error: lastError },
-          { status: 502, headers: { "Cache-Control": "no-store" } }
-        );
+        return failed(lastError, 502);
       }
 
       const errField = (check as { error?: unknown }).error;
       if (hasFallback && typeof errField === "string" && isRetriableError(action, errField)) {
         lastError = errField;
+        uncertain = true;
         continue;
+      }
+      if (
+        action === "process" &&
+        typeof errField === "string" &&
+        (uncertain || !upstream.ok || !DEFINITIVE_REJECTION_RE.test(errField))
+      ) {
+        return failed(errField, upstream.status);
       }
 
       return new Response(text, {
@@ -228,6 +302,7 @@ async function handleRpcProxy(request: Request, env: Env): Promise<Response> {
         },
       });
     } catch (err) {
+      uncertain = true;
       lastError =
         err instanceof Error && err.name === "AbortError"
           ? `Upstream RPC timed out after ${RPC_TIMEOUT_MS}ms`
@@ -239,13 +314,7 @@ async function handleRpcProxy(request: Request, env: Env): Promise<Response> {
     }
   }
 
-  return Response.json(
-    { error: lastError },
-    {
-      status: lastStatus === 429 ? 503 : 502,
-      headers: { "Cache-Control": "no-store" },
-    }
-  );
+  return failed(lastError, lastStatus === 429 ? 503 : 502);
 }
 
 export default {

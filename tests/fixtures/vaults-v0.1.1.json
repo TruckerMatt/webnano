@@ -1,0 +1,23 @@
+{
+  "password": "old password 1",
+  "bip39": {
+    "version": 1,
+    "kdf": "PBKDF2-SHA256",
+    "iterations": 600000,
+    "saltB64": "nZVJ7uorJ3LqmXG2dToEpQ==",
+    "ivB64": "bgtTAc2fZt5RC9vU",
+    "ciphertextB64": "zKNEuNmmTM6oWEPrmM1CYxZMa7X6NrU9pxTDALLFupXcaWPOSpjqiF0NJEXlsR/MLmXSoo7P6Q8+CERg+b1mqD/87nVUrdK2+En0YJcvRo6+vtIJHnVlA0qgL4TQ/5uRi9C5m4diZLzr1veXrIQnF+on96w0IgkGsvXzOD5sUZYRSuceRVukf9kmo0l7rEYVSCcBaJF7oyLg8rjmnBBvN6fqPTFASj/P6a2pL9/QaHpXtPBnCKo23TUNkkbXhArqFzI67xamnZ8/6ixnWdumEF7kjtEI0YDGCmWwYj13o0mn3NrnFqAi7bNv2RGkLpS7xbRzQP3usuwcjehcMuZoeRwbrOyaCq7TWmbsS4NVyJUtPRRKn9VgNatwsk0quLP0sp4+F9ALyXMGcnwK2BQdOtYgyV0ziUUx2uNQ+JjfjjDrDYZSFmODndY4ybhcW0jKsqkp+hDeP6933mafb5pxGdrdm89bIBTBhQ2B7V9W7nXLS6/DcYCNusx2T8uTkUEgwqOmKk+bhLiezSnhWnF3HTAUzhAjQrU3Y+nechjziMcy/g==",
+    "address": "nano_1ago7jdaipwf9jycz7fjn7s7sc7qz5gqdwrmqhham7fhfih1x9no74r15gwr",
+    "publicKey": "21d52c56885b8d3c7caf95b1a1725ca8b7f8dd75f313bbde8995af6c1e0e9e95"
+  },
+  "legacy": {
+    "version": 1,
+    "kdf": "PBKDF2-SHA256",
+    "iterations": 600000,
+    "saltB64": "y4gGBHsMNUdAJOESelsyjA==",
+    "ivB64": "uPq1z6X9uMw2pzQH",
+    "ciphertextB64": "d7QSthE3Z/7R702ntriBdqEtNyNnm0JhqRDC7VALYvKcDJIwxRsyZqxJGwAWFWAC3tYW7lvF6vsPdcNrMsY+K2SVCa3xeC3pjPMWqXVZlnjqNJTHOY6zMosQbDbhM2h2ixgezfeeq5y6c7okvbcEncOw1aN8/mJU/kAErAV56z8l0Su58CsqwTj00nlzsvW9LWhiyQnXuwS3nQ==",
+    "address": "nano_1sjkhzzeuhup4u9fbd9f77k9puwfbaadymfjnjgbtmiuchqqnmodbwrsnhn9",
+    "publicKey": "66327ffecdbf7616ced4aced29647b6f8d4a10bf4db1a45c9d4e1b53ef7a4eab"
+  }
+}

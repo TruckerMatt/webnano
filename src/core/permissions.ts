@@ -18,6 +18,26 @@ export interface OriginPermission {
 
 export const ROLLING_WINDOW_MS = 24 * 60 * 60 * 1000;
 
+/**
+ * Anyone on the network path can put their own script into a plain http:// page, so such a page must
+ * never pay without asking. Pages served from this machine are exempt.
+ */
+export function isAutoApproveOrigin(origin: string): boolean {
+  try {
+    const url = new URL(origin);
+    if (url.protocol === "https:") return true;
+    return (
+      url.protocol === "http:" &&
+      (url.hostname === "localhost" ||
+        url.hostname.endsWith(".localhost") ||
+        url.hostname === "[::1]" ||
+        /^127\.\d+\.\d+\.\d+$/.test(url.hostname))
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function createDefaultOriginPermission(
   origin: string,
   nowMs = Date.now()
@@ -97,7 +117,8 @@ export interface AutoApproveCheck {
     | "ZERO_AMOUNT"
     | "AUTO_APPROVE_DISABLED"
     | "EXCEEDS_PER_TX_LIMIT"
-    | "EXCEEDS_DAILY_BUDGET";
+    | "EXCEEDS_DAILY_BUDGET"
+    | "INSECURE_ORIGIN";
   dailySpentRaw: bigint;
   remainingDailyRaw: bigint;
 }
@@ -119,6 +140,15 @@ export function canAutoApprove(
     return {
       allowed: false,
       reason: "AUTO_APPROVE_DISABLED",
+      dailySpentRaw: 0n,
+      remainingDailyRaw: 0n,
+    };
+  }
+
+  if (!isAutoApproveOrigin(permission.origin)) {
+    return {
+      allowed: false,
+      reason: "INSECURE_ORIGIN",
       dailySpentRaw: 0n,
       remainingDailyRaw: 0n,
     };

@@ -1,3 +1,6 @@
+import { block as nanoBlock } from "nanocurrency-web";
+import { computeStateBlockHash } from "./blake2b";
+import { DEFINITIVE_REJECTION_RE } from "./broadcast";
 import { DEFAULT_REPRESENTATIVE } from "./protocol";
 
 export interface NanoStateBlock {
@@ -28,7 +31,9 @@ export interface ReceivableBlock {
 
 export interface ProcessResponse {
   hash?: string;
+  /** With `uncertain`, the block may have been published in spite of the error. */
   error?: string;
+  uncertain?: boolean;
 }
 
 export interface AccountHistoryEntry {
@@ -40,8 +45,17 @@ export interface AccountHistoryEntry {
   height?: string;
 }
 
+export interface BlockInfoResponse {
+  block_account?: string;
+  amount?: string;
+  balance?: string;
+  confirmed?: boolean;
+  contents?: NanoStateBlock | string;
+}
+
 export interface NanoWalletRpcClient {
   accountInfo(address: string): Promise<AccountInfoResponse>;
+  blockInfo(hash: string): Promise<BlockInfoResponse | null>;
   receivable(address: string, count?: number): Promise<Record<string, ReceivableBlock>>;
   workGenerate(hash: string, subtype: BlockSubtype): Promise<string>;
   process(block: NanoStateBlock, subtype: BlockSubtype): Promise<ProcessResponse>;
@@ -118,13 +132,14 @@ export class HttpNanoWalletRpcClient implements NanoWalletRpcClient {
   }
 
   private async postJson<T extends Record<string, unknown>>(
-    body: Record<string, unknown>
+    body: Record<string, unknown>,
+    rpcUrls = this.rpcUrls
   ): Promise<T> {
     let lastError: Error = new Error("Nano RPC request failed");
 
-    for (let i = 0; i < this.rpcUrls.length; i++) {
-      const targetUrl = this.rpcUrls[i];
-      const hasFallback = i < this.rpcUrls.length - 1;
+    for (let i = 0; i < rpcUrls.length; i++) {
+      const targetUrl = rpcUrls[i];
+      const hasFallback = i < rpcUrls.length - 1;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), this.timeoutMs);
 
@@ -263,6 +278,45 @@ export class HttpNanoWalletRpcClient implements NanoWalletRpcClient {
     };
   }
 
+  async blockInfo(hash: string): Promise<BlockInfoResponse | null> {
+    if (!HEX64_RE.test(hash)) {
+      throw new Error("Invalid block hash for block_info");
+    }
+    let data: Record<string, unknown>;
+    try {
+      data = await this.postJson({
+        action: "block_info",
+        json_block: "true",
+        hash: hash.toUpperCase(),
+      });
+    } catch (err) {
+      if (err instanceof Error && /block not found/i.test(err.message)) {
+        return null;
+      }
+      throw err;
+    }
+
+    if (typeof data.error === "string") {
+      if (/block not found/i.test(data.error)) return null;
+      throw new Error(data.error);
+    }
+
+    let contents: NanoStateBlock | string | undefined;
+    if (typeof data.contents === "string") {
+      contents = data.contents;
+    } else if (data.contents && typeof data.contents === "object" && !Array.isArray(data.contents)) {
+      contents = data.contents as NanoStateBlock;
+    }
+
+    return {
+      block_account: typeof data.block_account === "string" ? data.block_account : undefined,
+      amount: typeof data.amount === "string" ? data.amount : undefined,
+      balance: typeof data.balance === "string" ? data.balance : undefined,
+      confirmed: data.confirmed === true || data.confirmed === "true",
+      contents,
+    };
+  }
+
   async receivable(
     address: string,
     count = 20
@@ -391,24 +445,44 @@ export class HttpNanoWalletRpcClient implements NanoWalletRpcClient {
     return data.work.toUpperCase();
   }
 
+  /**
+   * Offers the block to one node after another until one accepts or definitively rejects it. Once a
+   * node gave no clear answer it may have published the block, so no later rejection settles it.
+   */
   async process(
     block: NanoStateBlock,
     subtype: BlockSubtype
   ): Promise<ProcessResponse> {
-    const data = await this.postJson({
+    const body = {
       action: "process",
       json_block: "true",
       subtype,
       block: sanitizeCanonicalBlock(block),
-    });
-
-    if (typeof data.error === "string") {
-      return { error: data.error };
+    };
+    let lastError = "Nano RPC process request failed";
+    let uncertain = false;
+    for (const url of this.rpcUrls) {
+      let data: Record<string, unknown>;
+      try {
+        data = await this.postJson(body, [url]);
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : "Nano RPC network error";
+        uncertain = true;
+        continue;
+      }
+      if (typeof data.hash === "string") return { hash: data.hash.toUpperCase() };
+      if (typeof data.error !== "string") {
+        lastError = "Nano RPC process response missing hash";
+        uncertain = true;
+        continue;
+      }
+      lastError = data.error;
+      if (data.uncertain !== true && DEFINITIVE_REJECTION_RE.test(lastError)) {
+        return uncertain ? { error: lastError, uncertain } : { error: lastError };
+      }
+      uncertain = true;
     }
-    if (typeof data.hash === "string") {
-      return { hash: data.hash.toUpperCase() };
-    }
-    return { error: "Nano RPC process response missing hash" };
+    return { error: lastError, uncertain };
   }
 }
 
@@ -422,6 +496,7 @@ export interface MockAccountState {
 
 export class MockNanoWalletRpcClient implements NanoWalletRpcClient {
   readonly accounts = new Map<string, MockAccountState>();
+  readonly blocks = new Map<string, NanoStateBlock>();
   readonly processedBlocks: Array<{
     hash: string;
     subtype: BlockSubtype;
@@ -438,13 +513,45 @@ export class MockNanoWalletRpcClient implements NanoWalletRpcClient {
       frontier?: string;
       representative?: string;
       unopened?: boolean;
+      /** Optional real private key to sign a valid frontier state block for verification. */
+      privateKey?: string;
+      /** Optional pre-signed frontier block. */
+      frontierBlock?: NanoStateBlock;
     } = {}
   ): void {
+    const rep = opts.representative ?? DEFAULT_REPRESENTATIVE;
+    const balance = BigInt(opts.balanceRaw ?? 0n);
+    let frontier = (opts.frontier ?? "1".repeat(64)).toUpperCase();
+
+    if (opts.frontierBlock) {
+      const h = computeStateBlockHash(opts.frontierBlock);
+      if (!h) throw new Error("Invalid frontierBlock passed to seedAccount");
+      frontier = h;
+      this.blocks.set(h, sanitizeCanonicalBlock(opts.frontierBlock));
+    } else if (opts.privateKey && !opts.unopened) {
+      const signed = nanoBlock.receive(
+        {
+          walletBalanceRaw: "0",
+          toAddress: address,
+          representativeAddress: rep,
+          frontier: ZERO_HASH,
+          transactionHash: (opts.frontier ?? "A".repeat(64)).toUpperCase(),
+          amountRaw: balance.toString(),
+          work: "0000000000000001",
+        },
+        opts.privateKey
+      );
+      const canonical = sanitizeCanonicalBlock(signed);
+      const h = computeStateBlockHash(canonical)!;
+      frontier = h;
+      this.blocks.set(h, canonical);
+    }
+
     this.accounts.set(address, {
       unopened: opts.unopened ?? false,
-      frontier: (opts.frontier ?? "1".repeat(64)).toUpperCase(),
-      balance: BigInt(opts.balanceRaw ?? 0n),
-      representative: opts.representative ?? DEFAULT_REPRESENTATIVE,
+      frontier,
+      balance,
+      representative: rep,
       receivable: new Map(),
     });
   }
@@ -453,8 +560,16 @@ export class MockNanoWalletRpcClient implements NanoWalletRpcClient {
     address: string,
     hash: string,
     amountRaw: bigint | string,
-    source?: string
-  ): void {
+    source?: string,
+    opts: {
+      /** Optional sender keypair to sign a genuine 2-block open+send chain for verification. */
+      senderAddress?: string;
+      senderPrivateKey?: string;
+      /** Optional pre-signed source and previous blocks. */
+      sourceBlock?: NanoStateBlock;
+      previousBlock?: NanoStateBlock;
+    } = {}
+  ): string {
     let acct = this.accounts.get(address);
     if (!acct) {
       acct = {
@@ -466,10 +581,73 @@ export class MockNanoWalletRpcClient implements NanoWalletRpcClient {
       };
       this.accounts.set(address, acct);
     }
-    acct.receivable.set(hash.toUpperCase(), {
-      amount: BigInt(amountRaw).toString(),
-      source,
+
+    const amt = BigInt(amountRaw);
+    let finalHash = hash.toUpperCase();
+    let finalSource = source;
+
+    if (opts.sourceBlock && opts.previousBlock) {
+      const prevH = computeStateBlockHash(opts.previousBlock);
+      const srcH = computeStateBlockHash(opts.sourceBlock);
+      if (!prevH || !srcH) throw new Error("Invalid source/previous blocks");
+      this.blocks.set(prevH, sanitizeCanonicalBlock(opts.previousBlock));
+      this.blocks.set(srcH, sanitizeCanonicalBlock(opts.sourceBlock));
+      finalHash = srcH;
+      finalSource = opts.sourceBlock.account;
+    } else if (opts.senderAddress && opts.senderPrivateKey) {
+      const startBalance = amt + 1000n;
+      const openBlock = sanitizeCanonicalBlock(
+        nanoBlock.receive(
+          {
+            walletBalanceRaw: "0",
+            toAddress: opts.senderAddress,
+            representativeAddress: DEFAULT_REPRESENTATIVE,
+            frontier: ZERO_HASH,
+            transactionHash: hash.toUpperCase(),
+            amountRaw: startBalance.toString(),
+            work: "0000000000000001",
+          },
+          opts.senderPrivateKey
+        )
+      );
+      const openHash = computeStateBlockHash(openBlock)!;
+      const sendBlock = sanitizeCanonicalBlock(
+        nanoBlock.send(
+          {
+            walletBalanceRaw: startBalance.toString(),
+            fromAddress: opts.senderAddress,
+            toAddress: address,
+            representativeAddress: DEFAULT_REPRESENTATIVE,
+            frontier: openHash,
+            amountRaw: amt.toString(),
+            work: "0000000000000002",
+          },
+          opts.senderPrivateKey
+        )
+      );
+      const sendHash = computeStateBlockHash(sendBlock)!;
+      this.blocks.set(openHash, openBlock);
+      this.blocks.set(sendHash, sendBlock);
+      finalHash = sendHash;
+      finalSource = opts.senderAddress;
+    }
+
+    acct.receivable.set(finalHash, {
+      amount: amt.toString(),
+      source: finalSource,
     });
+    return finalHash;
+  }
+
+  async blockInfo(hash: string): Promise<BlockInfoResponse | null> {
+    const blk = this.blocks.get(hash.toUpperCase());
+    if (!blk) return null;
+    return {
+      block_account: blk.account,
+      balance: blk.balance,
+      confirmed: true,
+      contents: { ...blk },
+    };
   }
 
   setFailNextProcess(message: string | null): void {
@@ -593,7 +771,9 @@ export class MockNanoWalletRpcClient implements NanoWalletRpcClient {
     }
 
     this.seq += 1;
-    const hash = this.seq.toString(16).toUpperCase().padStart(64, "E");
+    const hash =
+      computeStateBlockHash(block) ??
+      this.seq.toString(16).toUpperCase().padStart(64, "E");
     const nextBalance = BigInt(block.balance);
 
     acct.unopened = false;
@@ -601,7 +781,9 @@ export class MockNanoWalletRpcClient implements NanoWalletRpcClient {
     acct.balance = nextBalance;
     acct.representative = block.representative;
 
-    this.processedBlocks.push({ hash, subtype, block: { ...block } });
+    const stored = sanitizeCanonicalBlock(block);
+    this.blocks.set(hash, stored);
+    this.processedBlocks.push({ hash, subtype, block: stored });
     return { hash };
   }
 }

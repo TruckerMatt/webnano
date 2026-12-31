@@ -1,5 +1,8 @@
 name: Build Android APK
 
+# Builds a release APK signed with the key in the repository secrets (see README). There is no
+# fallback: without the secrets the build fails.
+
 on:
   push:
     tags:
@@ -7,20 +10,54 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "GitHub Release tag to attach APK to (e.g. v0.1.1)"
+        description: "Existing tag to build and attach the APK to (e.g. v0.1.2). Empty: only build."
         required: false
-        default: "v0.1.1"
+        default: ""
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-apk:
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      apk_name: ${{ steps.meta.outputs.apk_name }}
 
     steps:
+      - name: Validate release tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          TAG="${INPUT_TAG}"
+          if [ -z "${TAG}" ] && [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          if [ -n "${TAG}" ] && ! [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::The release tag must look like v1.2.3"
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Require signing secrets
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          for NAME in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!NAME}" ]; then
+              echo "::error::Repository secret ${NAME} is not set. See 'Android releases' in the README."
+              exit 1
+            fi
+          done
+
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.tag.outputs.tag || github.sha }}
 
       - name: Setup Node.js 24
         uses: actions/setup-node@v4
@@ -34,6 +71,19 @@ jobs:
           distribution: "temurin"
           java-version: "21"
 
+      - name: Check that the tag matches the version
+        id: meta
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          if [ -n "${TAG}" ] && [ "${TAG}" != "v${VERSION}" ]; then
+            echo "::error::Tag ${TAG} does not match version ${VERSION} in package.json"
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "apk_name=webnano-v${VERSION}-android.apk" >> "${GITHUB_OUTPUT}"
+
       - name: Install dependencies
         run: npm ci
 
@@ -43,44 +93,64 @@ jobs:
       - name: Add Capacitor Android platform
         run: npx cap add android
 
-      - name: Configure Android manifest, icons & version
+      - name: Configure Android manifest, icons, signing & version
         run: node scripts/configure-android.mjs
 
       - name: Sync Capacitor Android project
         run: npx cap sync android
 
-      - name: Build debug APK
-        working-directory: android
+      - name: Build signed release APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          APK_NAME: ${{ steps.meta.outputs.apk_name }}
         run: |
-          chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          export ANDROID_KEYSTORE_PATH="${RUNNER_TEMP}/webnano-release.keystore"
+          trap 'rm -f "${ANDROID_KEYSTORE_PATH}"' EXIT
+          printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${ANDROID_KEYSTORE_PATH}"
+          chmod +x android/gradlew
+          (cd android && ./gradlew assembleRelease --no-daemon)
+          cp android/app/build/outputs/apk/release/app-release.apk "${APK_NAME}"
 
-      - name: Prepare APK filename
-        id: meta
+      - name: Verify APK signature
+        env:
+          APK_NAME: ${{ steps.meta.outputs.apk_name }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.release_tag }}" ]; then
-            TAG="${{ inputs.release_tag }}"
-          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            TAG="${GITHUB_REF#refs/tags/}"
-          else
-            TAG="v$(node -p "require('./package.json').version")"
+          APKSIGNER="$(ls "${ANDROID_HOME}"/build-tools/*/apksigner | sort -V | tail -n 1)"
+          CERTS="$("${APKSIGNER}" verify --print-certs "${APK_NAME}")"
+          echo "${CERTS}"
+          if grep -qi "CN=Android Debug" <<< "${CERTS}"; then
+            echo "::error::The APK is signed with a debug key"
+            exit 1
           fi
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          APK_NAME="webnano-${TAG}-android.apk"
-          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
-          cp android/app/build/outputs/apk/debug/app-debug.apk "${APK_NAME}"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.meta.outputs.apk_name }}
           path: ${{ steps.meta.outputs.apk_name }}
+          if-no-files-found: error
 
+  attach-to-release:
+    needs: build-apk
+    if: needs.build-apk.outputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download APK
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build-apk.outputs.apk_name }}
+
+      # Fails if the release already has an APK of this name: a published file is never replaced.
       - name: Attach APK to GitHub Release
-        if: github.event_name == 'workflow_dispatch' && inputs.release_tag != '' || startsWith(github.ref, 'refs/tags/')
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="${{ steps.meta.outputs.tag }}"
-          APK="${{ steps.meta.outputs.apk_name }}"
-          gh release upload "${TAG}" "${APK}" --clobber
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build-apk.outputs.tag }}
+          APK_NAME: ${{ needs.build-apk.outputs.apk_name }}
+        run: gh release upload "${TAG}" "${APK_NAME}"
